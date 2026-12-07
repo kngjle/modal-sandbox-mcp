@@ -33,6 +33,10 @@ Around them:
   container reads back what the last one wrote.
 - **`~` is `/workspace`.** `bash` runs with `HOME=/workspace`, so `git config --global`, npm and pip
   caches live in the volume too.
+- **One project per directory.** The server's `instructions`, sent in the MCP `initialize`
+  handshake, tell the agent that `/workspace` is the root shared by every project and that each
+  repository belongs in its own subdirectory (`/workspace/<repo>`) — never cloned or initialized
+  straight into `/workspace`. The rule lives there once; tool descriptions stay short.
 - **Only the token gets in.** Every request needs `Authorization: Bearer <token>`; a container whose
   secret has no `MCP_AUTH_TOKEN` answers 503 to everything rather than running open.
 
@@ -167,7 +171,11 @@ import `FastMCP` from `mcp.server.fastmcp` instead. `TransportSecuritySettings(e
 is required because the endpoint is served at `<app>--<fn>.modal.run`, which the SDK's localhost
 guard otherwise answers with 421 — the Bearer token is what guards the endpoint.
 
-**Verified.** In process against the MCP Python SDK 2.3.0 and modal 1.7.0: `SANDBOX_NAME=agent1`,
+**Verified.** In process against the MCP Python SDK 2.3.0 and modal 1.7.0: `pytest` (`tests/`)
+checks that `instructions` name `/workspace` as the shared root kept in a Modal Volume, require a
+subdirectory per project and refuse cloning into `/workspace`, and that no tool description
+repeats that rule; a real MCP client over Streamable HTTP receives those `instructions` in
+`initialize` and lists the five tools. `SANDBOX_NAME=agent1`,
 `agent2` and `coding-2` give app, volume, secret and MCP server all `<name>-sandbox`, and the
 deploy-time `VolumeGetOrCreate`/`SecretGetOrCreate` requests carry that same name; an unset, empty
 or whitespace-only `SANDBOX_NAME` stops with a `ValueError` that shows the deploy command, while
