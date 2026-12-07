@@ -1,24 +1,28 @@
-"""A coding workspace for OwnAgent, served as a remote MCP server on Modal.
+"""A remote MCP sandbox on Modal: a shell and file tools over a persistent volume.
 
-`ownagent` connects to any Streamable HTTP MCP server, sends the headers saved
-with it (here `Authorization: Bearer …`) and installs the tools it lists as
-`mcp__<server>__<tool>`. This file is the server side of that: a Modal Volume at
-/workspace, a shell, and four file tools, all confined to the volume.
+Any Streamable HTTP MCP client connects to `<printed url>/mcp` with a Bearer
+token: the agent writes code, runs it, and finds the same files in the next
+container.
 
-Deploy (see the README beside this file):
+One file, one app. `SANDBOX_NAME` says which sandbox it is, read while the
+file is loaded, so several live side by side with nothing shared:
 
-    modal secret create ownagent-mcp-secret MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
-    modal deploy modal_mcp.py
+    modal secret create sandbox-mcp-secret MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+    modal deploy modal_mcp.py                          # app modal-sandbox-mcp
 
-The MCP endpoint is `<printed url>/mcp`, stateless on every request. Nothing but
-the token reaches it: a container without MCP_AUTH_TOKEN answers 503 to
-everything, and a wrong token gets 401.
+    modal secret create sandbox-mcp-secret-agent1 MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+    SANDBOX_NAME=agent1 modal deploy modal_mcp.py      # app sandbox-mcp-agent1
+
+Nothing but the token reaches the endpoint: a container without MCP_AUTH_TOKEN
+answers 503 to everything, and a wrong token gets 401. The README beside this
+file has the client side.
 """
 
 from __future__ import annotations
 
 import hmac
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Annotated
@@ -31,7 +35,26 @@ from pydantic import Field
 
 WORKSPACE = "/workspace"
 
-app = modal.App("ownagent-modal-mcp")
+# The sandbox this file deploys: empty for the default one, or a name like
+# `agent1`. Modal object names allow dots and underscores too, but hyphens keep
+# the app's `…modal.run` address readable, so nothing else is accepted.
+SANDBOX_NAME = os.environ.get("SANDBOX_NAME", "").strip()
+_SANDBOX_NAME_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+
+if SANDBOX_NAME and not (len(SANDBOX_NAME) <= 30 and _SANDBOX_NAME_PATTERN.fullmatch(SANDBOX_NAME)):
+    raise ValueError(
+        f"SANDBOX_NAME={SANDBOX_NAME!r} is not a usable sandbox name: use lowercase "
+        "letters, digits and hyphens, not starting or ending with a hyphen, at most 30 characters."
+    )
+
+
+def _name(base: str) -> str:
+    """`base` for the default sandbox, `base-<SANDBOX_NAME>` for a named one."""
+    return f"{base}-{SANDBOX_NAME}" if SANDBOX_NAME else base
+
+
+# The default sandbox keeps the project's name; a named one adds the name to it.
+app = modal.App(f"sandbox-mcp-{SANDBOX_NAME}" if SANDBOX_NAME else "modal-sandbox-mcp")
 
 # git for real work, ripgrep for search, node/npm for anything JS. The MCP server
 # is the Python SDK 2.x, where FastMCP became MCPServer (with `mcp<2` it is still
@@ -42,11 +65,13 @@ image = (
     .pip_install("mcp>=2.3,<3")
 )
 
-# The workspace survives containers; a new container reads it back as it was.
-volume = modal.Volume.from_name("ownagent-workspace", create_if_missing=True)
+# Each sandbox keeps its own workspace, so agent1 and agent2 share nothing.
+# `from_name` only names the volume: Modal creates or finds it when this file is
+# deployed, not when it is imported.
+volume = modal.Volume.from_name(_name("sandbox-workspace"), create_if_missing=True)
 
 # MCP_AUTH_TOKEN comes from this secret: never in the image, never in the source.
-secret = modal.Secret.from_name("ownagent-mcp-secret")
+secret = modal.Secret.from_name(_name("sandbox-mcp-secret"))
 
 # A result longer than this is cut in the middle. Models rarely need all of a
 # 2 MB log, and every character is paid for again on the way to the model.
@@ -96,7 +121,7 @@ def _output(exit_code: int, stdout: str, stderr: str) -> str:
 def make_server() -> MCPServer:
     """The MCP server and its five tools. Built once per container."""
     server = MCPServer(
-        name="ownagent-workspace",
+        name=_name("modal-sandbox"),
         instructions=(
             "A coding workspace at /workspace, kept in a Modal Volume, so files written here "
             "are still here in the next container. Paths are relative to /workspace."
@@ -287,11 +312,16 @@ def build_app():
     image=image,
     volumes={WORKSPACE: volume},
     secrets=[secret],
+    # A container imports this file again to find `web`, and there SANDBOX_NAME
+    # would be unset: every name would fall back to the default, and the
+    # `volume.commit()` calls would commit a volume this sandbox never mounts.
+    # Handing the name to the container keeps both sides on the same names.
+    env={"SANDBOX_NAME": SANDBOX_NAME} if SANDBOX_NAME else None,
     # Keep the container warm for 3 minutes after the last request, then let it
     # stop: a cold start costs a few seconds, an idle container costs credits.
     scaledown_window=180,
-    # One request may run up to 15 minutes; OwnAgent itself waits 20 seconds per
-    # MCP call, so long work belongs in the background (e.g. `nohup … &`).
+    # One request may run up to 15 minutes, but a client gives up on an MCP call
+    # much sooner, so long work belongs in the background (e.g. `nohup … &`).
     timeout=900,
 )
 @modal.asgi_app()

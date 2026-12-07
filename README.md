@@ -2,11 +2,14 @@
 
 A remote [MCP](https://modelcontextprotocol.io) server that gives a coding agent a real place to
 work: `/workspace`, a Modal Volume that outlives the container, with a shell and four file tools.
-An MCP client connects over Streamable HTTP, so the agent can write code, run it, and come back to
-the same files in the next conversation — from any machine, with nothing installed locally.
+Any Streamable HTTP MCP client connects with a URL and a Bearer token, so the agent can write code,
+run it, and come back to the same files in the next conversation — from any machine, with nothing
+installed locally.
 
 It is a single file (`modal_mcp.py`) deployed as one Modal function. The server is stateless (each
 request stands alone) and stops when nobody calls it, so idle time costs only the volume's storage.
+One file also serves several independent sandboxes — `agent1`, `agent2` and so on, each with its own
+app, workspace and token. See [Several sandboxes](#several-sandboxes).
 
 ## Tools
 
@@ -44,7 +47,7 @@ modal setup        # opens the browser; the free plan is enough
 
 ```bash
 TOKEN=$(openssl rand -hex 32)
-modal secret create ownagent-mcp-secret MCP_AUTH_TOKEN="$TOKEN"
+modal secret create sandbox-mcp-secret MCP_AUTH_TOKEN="$TOKEN"
 echo "$TOKEN"
 ```
 
@@ -59,10 +62,10 @@ modal deploy modal_mcp.py      # from the folder that holds the file
 ```
 
 The output ends with the web function's URL — for example
-`https://your-team--ownagent-modal-mcp-web.modal.run`. The MCP endpoint is that URL plus `/mcp`:
+`https://your-team--modal-sandbox-mcp-web.modal.run`. The MCP endpoint is that URL plus `/mcp`:
 
 ```
-https://your-team--ownagent-modal-mcp-web.modal.run/mcp
+https://your-team--modal-sandbox-mcp-web.modal.run/mcp
 ```
 
 `modal serve modal_mcp.py` gives a hot-reloading `-dev` URL instead, for trying changes before
@@ -70,33 +73,72 @@ deploying.
 
 ### 4. Connect a client
 
-Any Streamable HTTP MCP client works: give it the `…/mcp` URL and the token as a Bearer header.
-In [OwnAgent](https://github.com/kngjle/ownagent), open the agent's web UI, then `Extensions` in the
-sidebar → `+ Add server`:
+A client needs two things: the `…/mcp` URL and `Authorization: Bearer <token>` as a request header.
+In Claude Code:
 
-| Field | Value |
-| --- | --- |
-| Name | `modal-workspace` (or anything; it labels the card) |
-| Server URL | the `…/mcp` URL from step 3, with no trailing slash |
-| Authentication | `Bearer token` |
-| Token | the token printed in step 2 |
+```bash
+claude mcp add --transport http modal-sandbox https://your-team--modal-sandbox-mcp-web.modal.run/mcp \
+  --header "Authorization: Bearer $TOKEN"
+```
 
-Press `Add server`. The card should say `connected` and `5 tools`: `bash`, `read_file`,
-`write_file`, `edit_file`, `list_files`, installed as `mcp__<server>__<tool>`. A card that says
-`error` was refused — the line under it says what the server answered, and `Reconnect` tries again
-once the URL or token is fixed.
+or the same entry in a `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "modal-sandbox": {
+      "type": "http",
+      "url": "https://your-team--modal-sandbox-mcp-web.modal.run/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+Other clients (Cursor, VS Code, your own agent) take the same URL and header in whatever field they
+keep a remote server and its headers in. The server lists five tools — `bash`, `read_file`,
+`write_file`, `edit_file`, `list_files` — which the client exposes as `mcp__<server>__<tool>`. A
+client that reports a failed connection was refused: 401 for a missing or wrong token, 503 when the
+container has no `MCP_AUTH_TOKEN`.
+
+## Several sandboxes
+
+Each sandbox has its own app, volume and token, so two agents share no files and cannot call each
+other's endpoint. `SANDBOX_NAME` chooses the sandbox. It is read while the file is loaded, so it
+belongs on the deploy command:
+
+```bash
+TOKEN=$(openssl rand -hex 32)
+modal secret create sandbox-mcp-secret-agent1 MCP_AUTH_TOKEN="$TOKEN"
+SANDBOX_NAME=agent1 modal deploy modal_mcp.py
+```
+
+| `SANDBOX_NAME` | App | Volume | Secret |
+| --- | --- | --- | --- |
+| unset or empty | `modal-sandbox-mcp` | `sandbox-workspace` | `sandbox-mcp-secret` |
+| `agent1` | `sandbox-mcp-agent1` | `sandbox-workspace-agent1` | `sandbox-mcp-secret-agent1` |
+
+The named app gets its own URL — `https://your-team--sandbox-mcp-agent1-web.modal.run`, so its
+endpoint is that plus `/mcp` — and only its own secret's token opens it. Deploying the same
+`SANDBOX_NAME` again updates that sandbox and keeps its volume; `modal app list` and
+`modal volume list` show what exists.
+
+A name is lowercase letters, digits and hyphens, up to 30 characters (`agent1`, `coding-2`), because
+it also ends up in the app's `…modal.run` address. The volume is created by the first deploy; the
+secret has to exist first, so create it before deploying, as above.
 
 ## What to know
 
-**Files live in the volume.** Everything under `/workspace` persists in `ownagent-workspace`;
-anything else in the container (apt packages, a venv outside the workspace) is gone when the
-container stops. Put what you need in the image, or inside `/workspace`. `modal volume ls
-ownagent-workspace` lists the volume and `modal volume get ownagent-workspace <path>` downloads a
-file.
+**Files live in the volume.** Everything under `/workspace` persists in `sandbox-workspace` (or
+`sandbox-workspace-<SANDBOX_NAME>`); anything else in the container (apt packages, a venv outside
+the workspace) is gone when the container stops. Put what you need in the image, or inside
+`/workspace`. `modal volume ls sandbox-workspace` lists the volume and `modal volume get
+sandbox-workspace <path>` downloads a file.
 
-**Know your client's timeout.** OwnAgent waits 20 seconds for any MCP answer (`MCP_TIMEOUT_MS` in
-`src/agent/mcp.ts`), whatever `timeout_s` asks for, so keep commands under that and start long work
-in the background — `nohup pytest > test.log 2>&1 &` — then read the log in a later call.
+**Know your client's timeout.** Some clients give up on an MCP call after around 20 seconds, whatever
+`timeout_s` asks for, so keep commands under that and start long work in the background —
+`nohup pytest > test.log 2>&1 &` — then read the log in a later call. The function itself accepts a
+request for up to 15 minutes.
 
 **Idle costs almost nothing.** `scaledown_window=180` keeps the container warm for 3 minutes after
 the last request and then lets it stop, so idle time is storage only; the next request cold-starts
@@ -104,16 +146,17 @@ in a few seconds. Raise it if the agent is used in bursts and the wait gets in t
 
 **The token is the only door.** Every request needs `Authorization: Bearer <token>`, or it gets
 401. A container whose secret has no `MCP_AUTH_TOKEN` answers 503 to everything rather than running
-open. To rotate the token, `modal secret create ownagent-mcp-secret MCP_AUTH_TOKEN=<new> --force`
-and paste the new value into the Extensions form (the card's token is masked, so delete the server
-and add it again).
+open. To rotate the token, `modal secret create sandbox-mcp-secret MCP_AUTH_TOKEN=<new> --force`
+(for a named sandbox, `sandbox-mcp-secret-<SANDBOX_NAME>`) and put the new value in the client's
+configuration (a masked token cannot be edited in place).
 
 **Tune it in `modal_mcp.py`.** The image (git, curl, ripgrep, node, npm) and
 `pip_install("mcp>=2.3,<3")` are at the top — add packages there to give the agent more to work
 with. `MAX_TEXT`, `MAX_FILE_BYTES` and the tool definitions are below them. The app, volume, secret
-and server names (`ownagent-modal-mcp`, `ownagent-workspace`, `ownagent-mcp-secret`) are set in the
-same file; rename them freely, but keep the secret name in step 2 and the volume name in this
-section in sync.
+and server names come from the app at the top (`modal-sandbox-mcp` by default,
+`sandbox-mcp-<SANDBOX_NAME>` when named) and `_name("sandbox-workspace")`, `_name("sandbox-mcp-secret")`
+and `_name("modal-sandbox")`; changing a name starts a new object, so the volume begins empty and
+the secret has to be created under the new name first.
 
 **MCP Python SDK 2.x.** `FastMCP` was renamed `MCPServer`
 (`from mcp.server.mcpserver import MCPServer`), which is what this file uses. On `mcp<2`, pin it and
@@ -121,8 +164,11 @@ import `FastMCP` from `mcp.server.fastmcp` instead. `TransportSecuritySettings(e
 is required because the endpoint is served at `<app>--<fn>.modal.run`, which the SDK's localhost
 guard otherwise answers with 421 — the Bearer token is what guards the endpoint.
 
-**Verified.** Over Streamable HTTP with `@modelcontextprotocol/client` 2.4.0 — the handshake,
-`tools/list`, all five tools, 401 without or with a wrong token, 503 without the secret, refusals
-for paths outside the workspace, and the bash timeout — and again in process against the MCP Python
-SDK 2.3.0: 401/401/200 on `initialize`, `tools/list` with the five tools, 503 without the secret,
-and every tool exercised against a temporary workspace.
+**Verified.** In process against the MCP Python SDK 2.3.0 and modal 1.7.0: the default and
+`SANDBOX_NAME=agent1` names for app, volume, secret and server; invalid names rejected; the
+deploy-time `VolumeGetOrCreate`/`SecretGetOrCreate` requests carry the derived names; `SANDBOX_NAME`
+reaches the container as an environment variable; 401 without or with a wrong token, 200 on
+`initialize`, `tools/list` with the five tools, 503 without the secret, and every tool exercised
+against a temporary workspace (including a refused path outside it and the bash timeout). The
+protocol and auth path was also checked over Streamable HTTP with `@modelcontextprotocol/client`
+2.4.0 against a deployed URL before the renaming.
