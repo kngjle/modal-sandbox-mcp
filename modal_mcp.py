@@ -32,10 +32,6 @@ from pathlib import Path
 from typing import Annotated
 
 import modal
-from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import Field
 
 WORKSPACE = "/workspace"
 
@@ -76,6 +72,17 @@ image = (
     .apt_install("git", "curl", "ripgrep", "nodejs", "npm")
     .pip_install("mcp>=2.3,<3")
 )
+
+# The MCP SDK and pydantic live in the image, not on the machine that deploys:
+# `with image.imports()` imports them here, where they are installed, so
+# `modal deploy modal_mcp.py` needs only `modal` locally. A local import that
+# fails is recorded and re-raised only inside this image's container, where the
+# packages are present and the import succeeds.
+with image.imports():
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.transport_security import TransportSecuritySettings
+    from pydantic import Field
 
 # Each sandbox keeps its own workspace, so agent1 and agent2 share nothing.
 # `from_name` only names the volume: Modal creates or finds it when this file is

@@ -154,7 +154,10 @@ the new value in the client's configuration (a masked token cannot be edited in 
 
 **Tune it in `modal_mcp.py`.** The image (git, curl, ripgrep, node, npm) and
 `pip_install("mcp>=2.3,<3")` are at the top — add packages there to give the agent more to work
-with. `MAX_TEXT`, `MAX_FILE_BYTES` and the tool definitions are below them. `NAME = f"{SANDBOX_NAME}-sandbox"`
+with. Anything imported from those packages goes inside the `with image.imports():` block just
+below the image, which keeps `modal deploy` working on a machine where only `modal` is installed;
+the imports there are resolved in the image. `MAX_TEXT`, `MAX_FILE_BYTES` and the tool definitions
+are below them. `NAME = f"{SANDBOX_NAME}-sandbox"`
 is the app, volume, secret and server name all at once; changing it starts new objects, so the
 volume begins empty and the secret has to be created under the new name first.
 
