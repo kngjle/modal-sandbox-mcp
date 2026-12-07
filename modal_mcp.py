@@ -5,13 +5,17 @@ token: the agent writes code, runs it, and finds the same files in the next
 container.
 
 One file, one app. `SANDBOX_NAME` says which sandbox it is, read while the
-file is loaded, so several live side by side with nothing shared:
+file is loaded, and everything the sandbox owns is named `<SANDBOX_NAME>-sandbox`:
 
-    modal secret create sandbox-mcp-secret MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
-    modal deploy modal_mcp.py                          # app modal-sandbox-mcp
+    modal secret create agent1-sandbox MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+    SANDBOX_NAME=agent1 modal deploy modal_mcp.py
+    # app, volume, secret and MCP server: agent1-sandbox
+    # https://<your-team>--agent1-sandbox-web.modal.run/mcp
 
-    modal secret create sandbox-mcp-secret-agent1 MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
-    SANDBOX_NAME=agent1 modal deploy modal_mcp.py      # app sandbox-mcp-agent1
+A second agent is a second name, with nothing shared:
+
+    modal secret create agent2-sandbox MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+    SANDBOX_NAME=agent2 modal deploy modal_mcp.py
 
 Nothing but the token reaches the endpoint: a container without MCP_AUTH_TOKEN
 answers 503 to everything, and a wrong token gets 401. The README beside this
@@ -35,26 +39,34 @@ from pydantic import Field
 
 WORKSPACE = "/workspace"
 
-# The sandbox this file deploys: empty for the default one, or a name like
-# `agent1`. Modal object names allow dots and underscores too, but hyphens keep
+# The sandbox this file deploys: its name, like `agent1`. It is required, so a
+# deploy can never land on some other sandbox's app, volume or secret by
+# accident. Modal object names allow dots and underscores too, but hyphens keep
 # the app's `…modal.run` address readable, so nothing else is accepted.
 SANDBOX_NAME = os.environ.get("SANDBOX_NAME", "").strip()
+
+if not SANDBOX_NAME:
+    raise ValueError(
+        "SANDBOX_NAME is not set: it names the sandbox, and the app, volume, secret and MCP "
+        "server are all built from it.\n"
+        "Pass it on the deploy command, e.g.  SANDBOX_NAME=agent1 modal deploy modal_mcp.py\n"
+        "(create its secret first:  modal secret create agent1-sandbox MCP_AUTH_TOKEN=...)"
+    )
+
 _SANDBOX_NAME_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
-if SANDBOX_NAME and not (len(SANDBOX_NAME) <= 30 and _SANDBOX_NAME_PATTERN.fullmatch(SANDBOX_NAME)):
+if not (len(SANDBOX_NAME) <= 30 and _SANDBOX_NAME_PATTERN.fullmatch(SANDBOX_NAME)):
     raise ValueError(
         f"SANDBOX_NAME={SANDBOX_NAME!r} is not a usable sandbox name: use lowercase "
         "letters, digits and hyphens, not starting or ending with a hyphen, at most 30 characters."
     )
 
+# One sandbox, one name: the app, the volume, the secret and the MCP server are
+# all this. Modal keeps those in separate namespaces, so one shared name is
+# fine, and there is only one name to remember.
+NAME = f"{SANDBOX_NAME}-sandbox"
 
-def _name(base: str) -> str:
-    """`base` for the default sandbox, `base-<SANDBOX_NAME>` for a named one."""
-    return f"{base}-{SANDBOX_NAME}" if SANDBOX_NAME else base
-
-
-# The default sandbox keeps the project's name; a named one adds the name to it.
-app = modal.App(f"sandbox-mcp-{SANDBOX_NAME}" if SANDBOX_NAME else "modal-sandbox-mcp")
+app = modal.App(NAME)
 
 # git for real work, ripgrep for search, node/npm for anything JS. The MCP server
 # is the Python SDK 2.x, where FastMCP became MCPServer (with `mcp<2` it is still
@@ -68,10 +80,10 @@ image = (
 # Each sandbox keeps its own workspace, so agent1 and agent2 share nothing.
 # `from_name` only names the volume: Modal creates or finds it when this file is
 # deployed, not when it is imported.
-volume = modal.Volume.from_name(_name("sandbox-workspace"), create_if_missing=True)
+volume = modal.Volume.from_name(NAME, create_if_missing=True)
 
 # MCP_AUTH_TOKEN comes from this secret: never in the image, never in the source.
-secret = modal.Secret.from_name(_name("sandbox-mcp-secret"))
+secret = modal.Secret.from_name(NAME)
 
 # A result longer than this is cut in the middle. Models rarely need all of a
 # 2 MB log, and every character is paid for again on the way to the model.
@@ -121,7 +133,7 @@ def _output(exit_code: int, stdout: str, stderr: str) -> str:
 def make_server() -> MCPServer:
     """The MCP server and its five tools. Built once per container."""
     server = MCPServer(
-        name=_name("modal-sandbox"),
+        name=NAME,
         instructions=(
             "A coding workspace at /workspace, kept in a Modal Volume, so files written here "
             "are still here in the next container. Paths are relative to /workspace."
@@ -312,11 +324,12 @@ def build_app():
     image=image,
     volumes={WORKSPACE: volume},
     secrets=[secret],
-    # A container imports this file again to find `web`, and there SANDBOX_NAME
-    # would be unset: every name would fall back to the default, and the
-    # `volume.commit()` calls would commit a volume this sandbox never mounts.
-    # Handing the name to the container keeps both sides on the same names.
-    env={"SANDBOX_NAME": SANDBOX_NAME} if SANDBOX_NAME else None,
+    # A container imports this file again to find `web`, and there the deploy
+    # command's environment is gone: without the name, the import would stop with
+    # the ValueError above, and the `volume.commit()` calls would point at a
+    # volume this sandbox never mounts. Handing the name to the container keeps
+    # both sides on the same names.
+    env={"SANDBOX_NAME": SANDBOX_NAME},
     # Keep the container warm for 3 minutes after the last request, then let it
     # stop: a cold start costs a few seconds, an idle container costs credits.
     scaledown_window=180,
