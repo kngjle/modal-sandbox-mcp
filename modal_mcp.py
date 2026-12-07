@@ -1,0 +1,349 @@
+"""A remote MCP sandbox on Modal: a shell and file tools over a persistent volume.
+
+Any Streamable HTTP MCP client connects to `<printed url>/mcp` with a Bearer
+token: the agent writes code, runs it, and finds the same files in the next
+container.
+
+One file, one app. `SANDBOX_NAME` says which sandbox it is, read while the
+file is loaded, and everything the sandbox owns is named `<SANDBOX_NAME>-sandbox`:
+
+    modal secret create agent1-sandbox MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+    SANDBOX_NAME=agent1 modal deploy modal_mcp.py
+    # app, volume, secret and MCP server: agent1-sandbox
+    # https://<your-team>--agent1-sandbox-web.modal.run/mcp
+
+A second agent is a second name, with nothing shared:
+
+    modal secret create agent2-sandbox MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+    SANDBOX_NAME=agent2 modal deploy modal_mcp.py
+
+Nothing but the token reaches the endpoint: a container without MCP_AUTH_TOKEN
+answers 503 to everything, and a wrong token gets 401. The README beside this
+file has the client side.
+"""
+
+from __future__ import annotations
+
+import hmac
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Annotated
+
+import modal
+
+WORKSPACE = "/workspace"
+
+# The sandbox this file deploys: its name, like `agent1`. It is required, so a
+# deploy can never land on some other sandbox's app, volume or secret by
+# accident. Modal object names allow dots and underscores too, but hyphens keep
+# the app's `…modal.run` address readable, so nothing else is accepted.
+SANDBOX_NAME = os.environ.get("SANDBOX_NAME", "").strip()
+
+if not SANDBOX_NAME:
+    raise ValueError(
+        "SANDBOX_NAME is not set: it names the sandbox, and the app, volume, secret and MCP "
+        "server are all built from it.\n"
+        "Pass it on the deploy command, e.g.  SANDBOX_NAME=agent1 modal deploy modal_mcp.py\n"
+        "(create its secret first:  modal secret create agent1-sandbox MCP_AUTH_TOKEN=...)"
+    )
+
+_SANDBOX_NAME_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+
+if not (len(SANDBOX_NAME) <= 30 and _SANDBOX_NAME_PATTERN.fullmatch(SANDBOX_NAME)):
+    raise ValueError(
+        f"SANDBOX_NAME={SANDBOX_NAME!r} is not a usable sandbox name: use lowercase "
+        "letters, digits and hyphens, not starting or ending with a hyphen, at most 30 characters."
+    )
+
+# One sandbox, one name: the app, the volume, the secret and the MCP server are
+# all this. Modal keeps those in separate namespaces, so one shared name is
+# fine, and there is only one name to remember.
+NAME = f"{SANDBOX_NAME}-sandbox"
+
+app = modal.App(NAME)
+
+# git for real work, ripgrep for search, node/npm for anything JS. The MCP server
+# is the Python SDK 2.x, where FastMCP became MCPServer (with `mcp<2` it is still
+# `from mcp.server.fastmcp import FastMCP`, which this file does not import).
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git", "curl", "ripgrep", "nodejs", "npm")
+    .pip_install("mcp>=2.3,<3")
+)
+
+# The MCP SDK and pydantic live in the image, not on the machine that deploys:
+# `with image.imports()` imports them here, where they are installed, so
+# `modal deploy modal_mcp.py` needs only `modal` locally. A local import that
+# fails is recorded and re-raised only inside this image's container, where the
+# packages are present and the import succeeds.
+with image.imports():
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.transport_security import TransportSecuritySettings
+    from pydantic import Field
+
+# Each sandbox keeps its own workspace, so agent1 and agent2 share nothing.
+# `from_name` only names the volume: Modal creates or finds it when this file is
+# deployed, not when it is imported.
+volume = modal.Volume.from_name(NAME, create_if_missing=True)
+
+# MCP_AUTH_TOKEN comes from this secret: never in the image, never in the source.
+secret = modal.Secret.from_name(NAME)
+
+# A result longer than this is cut in the middle. Models rarely need all of a
+# 2 MB log, and every character is paid for again on the way to the model.
+MAX_TEXT = 30_000
+# Files above this are not read whole; bash with rg/sed narrows the read instead.
+MAX_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _clip(text: str, head: int = 10_000) -> str:
+    """`text` kept whole if short, otherwise its head and tail with a marker between."""
+    if len(text) <= MAX_TEXT:
+        return text
+    return f"{text[:head]}\n… [{len(text) - MAX_TEXT} characters cut] …\n{text[-(MAX_TEXT - head):]}"
+
+
+def _resolve(path: str) -> Path:
+    """`path` as a real path inside /workspace; anything landing outside is a tool error."""
+    root = Path(WORKSPACE).resolve()
+    target = Path(path).expanduser()
+    if not target.is_absolute():
+        target = root / target
+    target = target.resolve()
+    if target != root and root not in target.parents:
+        raise ToolError(f"path is outside the workspace: {path}")
+    return target
+
+
+def _relative(target: Path) -> str:
+    """`target` as the agent should see it: relative to /workspace."""
+    root = Path(WORKSPACE).resolve()
+    return "." if target == root else str(target.relative_to(root))
+
+
+def _output(exit_code: int, stdout: str, stderr: str) -> str:
+    """A finished command's output as one text block, clipped, with its exit code."""
+    parts: list[str] = []
+    if stdout.strip():
+        parts.append(stdout.rstrip())
+    if stderr.strip():
+        parts.append(f"[stderr]\n{stderr.rstrip()}")
+    if not parts:
+        parts.append("(no output)")
+    parts.append(f"[exit {exit_code}]")
+    return _clip("\n".join(parts))
+
+
+def make_server() -> MCPServer:
+    """The MCP server and its five tools. Built once per container."""
+    server = MCPServer(
+        name=NAME,
+        instructions=(
+            "A coding workspace at /workspace, kept in a Modal Volume, so files written here "
+            "are still here in the next container. Paths are relative to /workspace."
+        ),
+    )
+
+    @server.tool()
+    def bash(
+        command: Annotated[str, Field(description="The command line, run as `bash -lc`.")],
+        cwd: Annotated[str, Field(description="Directory to run it in, inside the workspace.")] = WORKSPACE,
+        timeout_s: Annotated[int, Field(description="Seconds before the command is killed (at most 600).")] = 60,
+    ) -> str:
+        """Run a bash command in the workspace; returns stdout, stderr and the exit code."""
+        workdir = _resolve(cwd)
+        if not workdir.is_dir():
+            raise ToolError(f"not a directory: {cwd}")
+        limit = max(1, min(int(timeout_s), 600))
+        try:
+            done = subprocess.run(
+                ["bash", "-lc", command],
+                cwd=workdir,
+                # ~ is the workspace, so `git config --global`, npm and pip caches
+                # land in the volume and are still there in the next container.
+                env={**os.environ, "HOME": WORKSPACE},
+                # A command that asks a question would otherwise wait forever.
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=limit,
+            )
+        except subprocess.TimeoutExpired as expired:
+            volume.commit()
+            out = _output(-1, str(expired.stdout or ""), str(expired.stderr or ""))
+            raise ToolError(f"timed out after {limit}s\n{out}") from None
+        volume.commit()
+        return _output(done.returncode, done.stdout, done.stderr)
+
+    @server.tool()
+    def read_file(
+        path: Annotated[str, Field(description="File to read, relative to /workspace.")],
+        offset: Annotated[int, Field(description="First line to return, counting from 1.")] = 1,
+        limit: Annotated[int, Field(description="How many lines to return (at most 2000).")] = 200,
+    ) -> str:
+        """Read a UTF-8 text file from the workspace, one numbered line per line."""
+        target = _resolve(path)
+        if not target.is_file():
+            raise ToolError(f"not a file: {path}")
+        size = target.stat().st_size
+        if size > MAX_FILE_BYTES:
+            raise ToolError(
+                f"{path} is {size / 1024 / 1024:.1f} MB; read part of it with bash, "
+                "e.g. rg -n 'pattern' <file> or sed -n '1,200p' <file>"
+            )
+        raw = target.read_bytes()
+        if b"\0" in raw[:8192]:
+            raise ToolError(f"{path} looks binary ({size} bytes)")
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        start = max(1, int(offset))
+        count = max(1, min(int(limit), 2000))
+        window = lines[start - 1 : start - 1 + count]
+        if not window:
+            return f"{_relative(target)} has {len(lines)} lines; nothing at or after line {start}"
+        numbered = "\n".join(f"{start + i:>5}\t{line}" for i, line in enumerate(window))
+        header = f"{_relative(target)} — lines {start}-{start + len(window) - 1} of {len(lines)}"
+        return _clip(f"{header}\n{numbered}")
+
+    @server.tool()
+    def write_file(
+        path: Annotated[str, Field(description="File to write, relative to /workspace.")],
+        content: Annotated[str, Field(description="The whole file contents.")],
+    ) -> str:
+        """Create or overwrite a text file in the workspace, making its directories."""
+        target = _resolve(path)
+        if target == Path(WORKSPACE).resolve() or target.is_dir():
+            raise ToolError(f"not a file path: {path}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        volume.commit()
+        return f"wrote {len(content)} characters to {_relative(target)} ({target.stat().st_size} bytes)"
+
+    @server.tool()
+    def edit_file(
+        path: Annotated[str, Field(description="File to edit, relative to /workspace.")],
+        old_text: Annotated[str, Field(description="Text to replace; it must appear exactly once in the file.")],
+        new_text: Annotated[str, Field(description="What to put in its place.")],
+    ) -> str:
+        """Replace one exact piece of text in a file, leaving the rest of it alone."""
+        if old_text == "":
+            raise ToolError("old_text must not be empty")
+        target = _resolve(path)
+        if not target.is_file():
+            raise ToolError(f"not a file: {path}")
+        text = target.read_text(encoding="utf-8", errors="replace")
+        hits = text.count(old_text)
+        if hits == 0:
+            raise ToolError(f"old_text was not found in {_relative(target)}")
+        if hits > 1:
+            raise ToolError(
+                f"old_text appears {hits} times in {_relative(target)}; "
+                "include more of the surrounding text so it is unique"
+            )
+        target.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
+        volume.commit()
+        return f"edited {_relative(target)}: replaced 1 occurrence of {len(old_text)} characters"
+
+    @server.tool()
+    def list_files(
+        path: Annotated[str, Field(description="Directory to list, relative to /workspace.")] = ".",
+    ) -> str:
+        """List a directory of the workspace, one entry per line, directories ending in '/'."""
+        target = _resolve(path)
+        if not target.is_dir():
+            raise ToolError(f"not a directory: {path}")
+        entries = sorted(target.iterdir(), key=lambda entry: (entry.is_file(), entry.name.lower()))
+        if not entries:
+            return f"{_relative(target)}: (empty)"
+        lines = [f"{entry.name}/" if entry.is_dir() else entry.name for entry in entries[:1000]]
+        if len(entries) > len(lines):
+            lines.append(f"… [{len(entries) - len(lines)} more entries cut]")
+        return _clip(f"{_relative(target)}:\n" + "\n".join(lines))
+
+    return server
+
+
+async def _respond(send, status: int, payload: bytes, headers: dict[str, str]) -> None:
+    """Send one small JSON response."""
+    raw = [(b"content-type", b"application/json"), *[(k.encode(), v.encode()) for k, v in headers.items()]]
+    await send({"type": "http.response.start", "status": status, "headers": raw})
+    await send({"type": "http.response.body", "body": payload})
+
+
+class BearerAuth:
+    """ASGI middleware: let through only `Authorization: Bearer <token>`, else 401.
+
+    Plain ASGI rather than Starlette's BaseHTTPMiddleware, so an SSE response from
+    the MCP endpoint streams through instead of being buffered by the middleware.
+    """
+
+    def __init__(self, app, token: str) -> None:
+        self.app = app
+        self.expected = token.encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            # The lifespan scope is how the MCP session manager starts.
+            await self.app(scope, receive, send)
+            return
+        header = dict(scope["headers"]).get(b"authorization", b"")
+        scheme, _, value = header.partition(b" ")
+        if scheme.lower() != b"bearer" or not hmac.compare_digest(value.strip(), self.expected):
+            await _respond(send, 401, b'{"error":"unauthorized"}', {"www-authenticate": "Bearer"})
+            return
+        await self.app(scope, receive, send)
+
+
+class Refuse:
+    """ASGI app that answers every request with 503: a container with no token."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return
+        await _respond(send, 503, f'{{"error":"{self.reason}"}}'.encode(), {})
+
+
+def build_app():
+    """The ASGI app Modal serves: /mcp behind the Bearer check, with its lifespan."""
+    token = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+    if not token:
+        print("MCP_AUTH_TOKEN is not set on this container — refusing every request.")
+        return Refuse("MCP_AUTH_TOKEN is not set on the server")
+    mcp_app = make_server().streamable_http_app(
+        streamable_http_path="/mcp",
+        stateless_http=True,
+        # The SDK guards localhost by default (DNS rebinding); this container is
+        # reached at <app>--<fn>.modal.run, which that guard answers with 421.
+        # The Bearer token is what guards this endpoint.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    return BearerAuth(mcp_app, token)
+
+
+@app.function(
+    image=image,
+    volumes={WORKSPACE: volume},
+    secrets=[secret],
+    # A container imports this file again to find `web`, and there the deploy
+    # command's environment is gone: without the name, the import would stop with
+    # the ValueError above, and the `volume.commit()` calls would point at a
+    # volume this sandbox never mounts. Handing the name to the container keeps
+    # both sides on the same names.
+    env={"SANDBOX_NAME": SANDBOX_NAME},
+    # Keep the container warm for 3 minutes after the last request, then let it
+    # stop: a cold start costs a few seconds, an idle container costs credits.
+    scaledown_window=180,
+    # One request may run up to 15 minutes, but a client gives up on an MCP call
+    # much sooner, so long work belongs in the background (e.g. `nohup … &`).
+    timeout=900,
+)
+@modal.asgi_app()
+def web():
+    return build_app()
