@@ -13,16 +13,6 @@ request stands alone) and stops when nobody calls it, so idle time costs only th
 sandboxes — `agent1`, `agent2` and so on, each with its own app, workspace and token. See
 [Several sandboxes](#several-sandboxes).
 
-## Cost
-
-Modal's free Starter plan covers this. It includes $30 of compute credit every month, shared by the
-whole workspace, and 1 TiB/month of Volume storage — a code workspace is nowhere near that, so an
-idle sandbox costs $0. CPU and memory are billed by the second only while a container exists: during
-a request and the 3-minute keep-warm window after it (`scaledown_window=180`), and nothing once the
-app has scaled to zero. At Modal's minimum of 0.125 core and 128 MiB, an active minute costs a
-fraction of a cent, so ordinary use stays well inside the credit. Current prices:
-<https://modal.com/pricing>.
-
 ## Tools
 
 | Tool | What it does |
@@ -166,6 +156,16 @@ Deploying the same `SANDBOX_NAME` again updates that sandbox and keeps its volum
 and `modal volume list` show what exists. The volume is created by the first deploy, but the secret
 has to exist first, so create it before deploying, as above.
 
+## Cost
+
+Modal's free Starter plan covers this. It includes $30 of compute credit every month, shared by the
+whole workspace, and 1 TiB/month of Volume storage — a code workspace is nowhere near that, so an
+idle sandbox costs $0. CPU and memory are billed by the second only while a container exists: during
+a request and the 3-minute keep-warm window after it (`scaledown_window=180`), and nothing once the
+app has scaled to zero. At Modal's minimum of 0.125 core and 128 MiB, an active minute costs a
+fraction of a cent, so ordinary use stays well inside the credit. Current prices:
+<https://modal.com/pricing>.
+
 ## What to know
 
 **Files live in the volume.** Everything under `/workspace` persists in `<SANDBOX_NAME>-sandbox`
@@ -179,9 +179,9 @@ workspace) is gone when the container stops. Put what you need in the image, or 
 `nohup pytest > test.log 2>&1 &` — then read the log in a later call. The function itself accepts a
 request for up to 15 minutes.
 
-**Idle costs almost nothing.** `scaledown_window=180` keeps the container warm for 3 minutes after
-the last request and then lets it stop, so idle time is storage only; the next request cold-starts
-in a few seconds. Raise it if the agent is used in bursts and the wait gets in the way.
+**Cold starts.** After the 3-minute keep-warm window the container stops, and the next request
+cold-starts in a few seconds. Raise `scaledown_window` if the agent is used in bursts and the wait
+gets in the way.
 
 **Rotating the token.** `modal secret create agent1-sandbox MCP_AUTH_TOKEN=<new> --force` (or
 `./deploy.sh agent1 --rotate-token`) makes a new token, and the client's configuration has to take
