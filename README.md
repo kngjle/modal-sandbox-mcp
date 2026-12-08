@@ -40,7 +40,27 @@ Around them:
 - **Only the token gets in.** Every request needs `Authorization: Bearer <token>`; a container whose
   secret has no `MCP_AUTH_TOKEN` answers 503 to everything rather than running open.
 
-## Deploy in 4 steps
+## Deploy
+
+### One command
+
+```bash
+./deploy.sh agent1                  # creates the secret if it is missing, then deploys
+./deploy.sh agent1 --rotate-token   # replaces the token, then deploys
+```
+
+`deploy.sh <sandbox-name>` does the four steps below, in order: it checks `modal secret list` for
+`<sandbox-name>-sandbox`, makes a token with `openssl rand -hex 32` and stores it **the first time
+only** — an existing token is kept, because that is the one the clients already hold — then runs
+`SANDBOX_NAME=<sandbox-name> modal deploy modal_mcp.py`. It ends with the `…/mcp` endpoint and,
+when it made one, the new token; a run that kept the token says so instead. `--rotate-token` makes
+a new token and replaces the secret (`modal secret create --force`), so update the clients after it.
+The name follows the same rule as `SANDBOX_NAME` (lowercase letters, digits and hyphens, at most
+30 characters, no leading or trailing hyphen); a missing or unusable name, or an unknown flag,
+prints the usage and exits non-zero without touching Modal. The script uses `modal` from `PATH`, or
+`.venv/bin/modal` beside it when `PATH` has none, and needs `openssl`.
+
+By hand, the same thing in four steps:
 
 ### 1. Install the Modal client and sign in
 
@@ -70,8 +90,9 @@ SANDBOX_NAME=agent1 modal deploy modal_mcp.py      # from the folder that holds 
 ```
 
 `SANDBOX_NAME` is required: without it the file stops with a `ValueError` that shows this command.
-The output ends with the web function's URL, and the app is named after the sandbox — for example
-`https://your-team--agent1-sandbox-web.modal.run`. The MCP endpoint is that URL plus `/mcp`:
+The output shows the web function's URL in its object tree, and the app is named after the sandbox
+— for example `https://your-team--agent1-sandbox-web.modal.run`. The MCP endpoint is that URL plus
+`/mcp`:
 
 ```
 https://your-team--agent1-sandbox-web.modal.run/mcp
@@ -122,6 +143,8 @@ modal secret create agent2-sandbox MCP_AUTH_TOKEN="$TOKEN"
 SANDBOX_NAME=agent2 modal deploy modal_mcp.py
 ```
 
+or `./deploy.sh agent2`, which does the same three commands and keeps an existing token.
+
 `SANDBOX_NAME=agent1` gives app `agent1-sandbox`, volume `agent1-sandbox`, secret `agent1-sandbox`
 and MCP server `agent1-sandbox`; `agent2` gives `agent2-sandbox` for all four. They are separate
 objects in Modal, so the same name in each is not a clash — it is one name to remember, and the
@@ -153,8 +176,9 @@ in a few seconds. Raise it if the agent is used in bursts and the wait gets in t
 
 **The token is the only door.** Every request needs `Authorization: Bearer <token>`, or it gets
 401. A container whose secret has no `MCP_AUTH_TOKEN` answers 503 to everything rather than running
-open. To rotate the token, `modal secret create agent1-sandbox MCP_AUTH_TOKEN=<new> --force` and put
-the new value in the client's configuration (a masked token cannot be edited in place).
+open. To rotate the token, `modal secret create agent1-sandbox MCP_AUTH_TOKEN=<new> --force` (or
+`./deploy.sh agent1 --rotate-token`) and put the new value in the client's configuration (a masked
+token cannot be edited in place).
 
 **Tune it in `modal_mcp.py`.** The image (git, curl, ripgrep, node, npm) and
 `pip_install("mcp>=2.3,<3")` are at the top — add packages there to give the agent more to work
@@ -185,3 +209,16 @@ surrounding whitespace is stripped; `SANDBOX_NAME` reaches the container as an e
 without the secret, and every tool exercised against a temporary workspace (including a refused
 path outside it and the bash timeout). The protocol and auth path was also checked over Streamable
 HTTP with `@modelcontextprotocol/client` 2.4.0 against a deployed URL before the renaming.
+
+**The deploy script.** `tests/test_deploy_sh.py` runs `deploy.sh` against a fake `modal` first on
+`PATH` that records each call and keeps the secrets it is given, so none of it reaches Modal: a
+missing name, an unusable name and an unknown flag print the usage and exit 2 without calling
+`modal`; a first deploy calls `secret list --json`, then `secret create agent1-sandbox
+MCP_AUTH_TOKEN=…` once, then `SANDBOX_NAME=agent1 modal deploy …/modal_mcp.py`, and prints the
+created token and the `…/mcp` URL; a second deploy with the secret present calls no `secret create`,
+deploys, and prints no token; `--rotate-token` calls `secret create --force` and prints the new
+token; a secret named `agent1-sandbox2` does not count as `agent1-sandbox`; a failing `secret list`
+stops before creating anything, a failing deploy exits with its status, a missing `modal` points at
+`pip install modal`, and a repo with only `.venv/bin/modal` deploys through it. `modal secret list
+--json` prints a JSON array of objects whose first key is `name` in modal 1.7.0, which is what the
+script matches.
