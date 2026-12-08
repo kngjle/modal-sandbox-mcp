@@ -142,8 +142,11 @@ def make_server() -> MCPServer:
     server = MCPServer(
         name=NAME,
         instructions=(
-            "A coding workspace at /workspace, kept in a Modal Volume, so files written here "
-            "are still here in the next container. Paths are relative to /workspace."
+            "/workspace is the persistent root workspace (also HOME), kept in a Modal Volume "
+            "and shared by every task and project, so files written here are still here in "
+            "the next container. Put each repository or project in its own subdirectory, "
+            "e.g. /workspace/<repo>, and never clone or init a repository directly in "
+            "/workspace itself. Tool paths are relative to /workspace."
         ),
     )
 
