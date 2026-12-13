@@ -17,7 +17,7 @@ sandboxes — `agent1`, `agent2` and so on, each with its own app, workspace and
 
 | Tool | What it does |
 | --- | --- |
-| `bash` | Runs a command with `bash -lc` in a directory of the workspace, returns stdout, stderr and the exit code. Killed after `timeout_s` (at most 600). |
+| `bash` | Runs a command with `bash -lc` as the unprivileged `agent` user in a directory of the workspace, returns stdout, stderr and the exit code. Killed after `timeout_s` (at most 600). |
 | `read_file` | Reads a UTF-8 text file, one numbered line per line, with `offset`/`limit` for large files. |
 | `write_file` | Creates or overwrites a file, making its parent directories. |
 | `edit_file` | Replaces one exact piece of text that appears exactly once, leaving the rest of the file alone. |
@@ -33,9 +33,15 @@ Around them:
   container reads back what the last one wrote.
 - **`~` is `/workspace`.** `bash` runs with `HOME=/workspace`, so `git config --global`, npm and pip
   caches live in the volume too.
+- **`bash` runs as another user.** The server keeps root, and a command runs as `agent` (UID 1000, no
+  supplementary groups), so it cannot read the server's own environment out of
+  `/proc/$PPID/environ` either. Root-only steps are not a command's: put packages in the image.
+- **The workspace is the command's.** `/workspace` and everything in it belongs to `agent`: the tree
+  is handed over when the container starts, and `write_file`/`edit_file` hand over each file and
+  directory they make, so a command can edit and delete what the server wrote.
 - **`bash` gets a small environment.** Only `PATH`, the locale (`LANG`, `LC_ALL`, `LC_CTYPE`), `TERM`,
-  `TZ`, `TMPDIR`, `USER` and `LOGNAME` are copied from the container, and `HOME` is the workspace;
-  `MCP_AUTH_TOKEN` and `MODAL_*` are not passed to a command.
+  `TZ` and `TMPDIR` are copied from the container; `USER` and `LOGNAME` say `agent`, `HOME` is the
+  workspace, and `MCP_AUTH_TOKEN` and `MODAL_*` are not passed to a command.
 - **One project per directory.** The server's `instructions`, sent in the MCP `initialize`
   handshake, tell the agent that `/workspace` is the root shared by every project and that each
   repository belongs in its own subdirectory (`/workspace/<repo>`) — never cloned or initialized
@@ -216,7 +222,10 @@ pytest
 Nothing is deployed and nothing reaches Modal. `tests/test_instructions.py` loads the server in
 process with `SANDBOX_NAME=agent1` and checks that `instructions` carry the rule that each project
 goes in its own subdirectory, that the five tools are listed, and that no tool description repeats
-the rule. `tests/test_deploy_sh.py` runs `deploy.sh` with a fake `modal` first on `PATH`: name and
+the rule. `tests/test_bash_env.py` checks the environment a command gets and the user it runs as.
+`tests/test_workspace_owner.py` replaces the `chown` with a recorder and checks that the workspace,
+a written file and its directories change hands, and that a workspace already owned costs no write.
+`tests/test_deploy_sh.py` runs `deploy.sh` with a fake `modal` first on `PATH`: name and
 flag validation, the secret created once and kept on the next run, `--rotate-token`, and every
 failure path.
 

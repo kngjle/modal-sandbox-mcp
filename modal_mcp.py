@@ -20,12 +20,17 @@ A second agent is a second name, with nothing shared:
 Nothing but the token reaches the endpoint: a container without MCP_AUTH_TOKEN
 answers 503 to everything, and a wrong token gets 401. The README beside this
 file has the client side.
+
+A command runs as an unprivileged user (`agent`, UID 1000) while the server stays
+root, so a command cannot read the server's own environment either: `/proc/<pid>`
+is its owner's, and `/proc/$PPID/environ` would otherwise hand over the token.
 """
 
 from __future__ import annotations
 
 import hmac
 import os
+import pwd
 import re
 import subprocess
 from pathlib import Path
@@ -34,6 +39,15 @@ from typing import Annotated
 import modal
 
 WORKSPACE = "/workspace"
+
+# Who a command runs as. This server stays root because its environment holds the
+# token, and a process of the same user could read that environment back out of
+# /proc/$PPID/environ, where no allowlist reaches: a different user cannot read it
+# at all, so `bash` runs as `agent`. The workspace belongs to this user too (see
+# `_hand_to_bash`), and so does everything `bash` creates.
+BASH_USER = "agent"
+BASH_UID = 1000
+BASH_GID = 1000
 
 # The sandbox this file deploys: its name, like `agent1`. It is required, so a
 # deploy can never land on some other sandbox's app, volume or secret by
@@ -71,6 +85,12 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git", "curl", "ripgrep", "nodejs", "npm")
     .pip_install("mcp>=2.3,<3")
+    # The user `bash` runs as, created here so every container has it at the same
+    # UID; `bash` is the only thing that uses it, and the server keeps root.
+    .run_commands(
+        f"groupadd --gid {BASH_GID} {BASH_USER}",
+        f"useradd --uid {BASH_UID} --gid {BASH_GID} --shell /bin/bash --create-home {BASH_USER}",
+    )
 )
 
 # The MCP SDK and pydantic live in the image, not on the machine that deploys:
@@ -94,7 +114,8 @@ secret = modal.Secret.from_name(NAME)
 
 # What `bash` inherits from this process. The container's environment also holds
 # MCP_AUTH_TOKEN and the MODAL_* variables; a command the model types must not be
-# able to read them, so only these are copied, and only when they are set.
+# able to read them, so only these are copied, and only when they are set. USER and
+# LOGNAME are copied too, but overwritten with the user a command runs as.
 BASH_ENV_KEYS = (
     "PATH",
     "LANG",
@@ -152,16 +173,116 @@ def _output(exit_code: int, stdout: str, stderr: str) -> str:
     return _clip("\n".join(parts))
 
 
-def _bash_env() -> dict[str, str]:
-    """The environment `bash` runs with: a few runtime variables and `HOME`.
+def _bash_identity() -> tuple[int, int] | None:
+    """`(uid, gid)` of the user `bash` runs as, or None to run as this process.
+
+    None when the server is not root (a local `pytest`, say), or when the image
+    has no such user, as an image built before it was added does. Then `bash` runs
+    as the server's own user: the allowlist still holds, but `/proc/$PPID/environ`
+    does not, which is the reason for the separate user in the first place.
+    """
+    if os.geteuid() != 0:
+        return None
+    try:
+        entry = pwd.getpwnam(BASH_USER)
+    except KeyError:
+        return None
+    return entry.pw_uid, entry.pw_gid
+
+
+def _chown(item: Path, ids: tuple[int, int]) -> None:
+    """Give one path to `ids`, without following it: a symlink stays a symlink."""
+    os.chown(item, ids[0], ids[1], follow_symlinks=False)
+
+
+def _hand_over(item: Path, ids: tuple[int, int]) -> int:
+    """Give `item` to `ids`; 1 if it changed hands, 0 if it already was theirs."""
+    try:
+        stat = item.lstat()
+    except OSError:
+        return 0
+    if (stat.st_uid, stat.st_gid) == ids:
+        return 0
+    try:
+        _chown(item, ids)
+    except OSError:
+        # A mount that refuses chown leaves the file as it is; the command will
+        # report its own permission error on it if it needs to write.
+        return 0
+    return 1
+
+
+def _claim_chain(target: Path, ids: tuple[int, int]) -> None:
+    """Give `target` and the directories above it, up to the workspace, to `ids`.
+
+    A file the server writes is root's, and a directory root made is not one
+    `bash` can add to; both are handed over, one stat each on the way up.
+    """
+    root = Path(WORKSPACE).resolve()
+    item = target
+    while True:
+        _hand_over(item, ids)
+        parent = item.parent
+        if item == root or parent == item or (parent != root and root not in parent.parents):
+            return
+        item = parent
+
+
+def _claim_tree(root: Path, ids: tuple[int, int]) -> int:
+    """Give `root` and everything already in it to `ids`; returns how many changed.
+
+    The workspace outlives the image: files written by an earlier deploy are
+    root's and `bash` is not, so the whole tree is handed over once when the
+    container starts. A workspace that is already the user's costs one stat per
+    entry and no writes.
+    """
+    changed = _hand_over(root, ids)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in (*dirnames, *filenames):
+            changed += _hand_over(Path(dirpath) / name, ids)
+    return changed
+
+
+def _hand_to_bash(target: Path) -> None:
+    """When the server is root, leave `target` and its directories to `bash`'s user."""
+    ids = _bash_identity()
+    if ids is not None:
+        _claim_chain(target, ids)
+
+
+_prepared = False
+
+
+def _prepare_workspace() -> None:
+    """Give the whole workspace to `bash`'s user at container start, and commit it.
+
+    Once per container: the walk is its whole cost, and no later request needs it.
+    """
+    global _prepared
+    ids = _bash_identity()
+    root = Path(WORKSPACE)
+    if _prepared or ids is None or not root.is_dir():
+        return
+    _prepared = True
+    if _claim_tree(root, ids):
+        volume.commit()
+
+
+def _bash_env(identity: tuple[int, int] | None = None) -> dict[str, str]:
+    """The environment `bash` runs with: a few runtime variables, `HOME`, and who it is.
 
     `os.environ` as a whole is not forwarded: it carries the token from the
     secret and Modal's own `MODAL_*` variables, which a command must not read.
+    `identity` is the user the command runs as; `USER` and `LOGNAME` say `agent`
+    then, not the root server it cannot become.
     """
     env = {key: os.environ[key] for key in BASH_ENV_KEYS if key in os.environ}
     # ~ is the workspace, so `git config --global`, npm and pip caches land in
     # the volume and are still there in the next container.
     env["HOME"] = WORKSPACE
+    if identity is not None:
+        env["USER"] = BASH_USER
+        env["LOGNAME"] = BASH_USER
     return env
 
 
@@ -184,16 +305,23 @@ def make_server() -> MCPServer:
         cwd: Annotated[str, Field(description="Directory to run it in, inside the workspace.")] = WORKSPACE,
         timeout_s: Annotated[int, Field(description="Seconds before the command is killed (at most 600).")] = 60,
     ) -> str:
-        """Run a bash command in the workspace; returns stdout, stderr and the exit code."""
+        """Run a bash command as the unprivileged `agent` user; returns stdout, stderr and the exit code."""
         workdir = _resolve(cwd)
         if not workdir.is_dir():
             raise ToolError(f"not a directory: {cwd}")
         limit = max(1, min(int(timeout_s), 600))
+        identity = _bash_identity()
+        # Root's environment is readable by /proc/$PPID/environ to any process of
+        # the same user, so the command runs as another user when there is one.
+        # The child changes directory before it changes user, as root, and its
+        # supplementary groups are dropped rather than root's being inherited.
+        unprivileged = {"user": identity[0], "group": identity[1], "extra_groups": []} if identity else {}
         try:
             done = subprocess.run(
                 ["bash", "-lc", command],
                 cwd=workdir,
-                env=_bash_env(),
+                env=_bash_env(identity),
+                **unprivileged,
                 # A command that asks a question would otherwise wait forever.
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -249,6 +377,7 @@ def make_server() -> MCPServer:
             raise ToolError(f"not a file path: {path}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+        _hand_to_bash(target)
         volume.commit()
         return f"wrote {len(content)} characters to {_relative(target)} ({target.stat().st_size} bytes)"
 
@@ -274,6 +403,7 @@ def make_server() -> MCPServer:
                 "include more of the surrounding text so it is unique"
             )
         target.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
+        _hand_to_bash(target)
         volume.commit()
         return f"edited {_relative(target)}: replaced 1 occurrence of {len(old_text)} characters"
 
@@ -345,6 +475,8 @@ def build_app():
     if not token:
         print("MCP_AUTH_TOKEN is not set on this container — refusing every request.")
         return Refuse("MCP_AUTH_TOKEN is not set on the server")
+    # Once per container: the workspace is the user's before the first command.
+    _prepare_workspace()
     mcp_app = make_server().streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,

@@ -1,9 +1,11 @@
-"""`bash` runs with the allowlisted environment, never with the server's own.
+"""`bash` runs with the allowlisted environment, as a user that is not the server.
 
 The container's environment carries `MCP_AUTH_TOKEN` from the secret and Modal's
 `MODAL_*` variables; a command the model types must not be able to read them,
-while `PATH`, `HOME` and the locale still have to reach the shell. Runs in
-process, with only `modal` and the MCP SDK installed:
+while `PATH`, `HOME` and the locale still have to reach the shell — and neither
+must it be able to read them back out of `/proc/$PPID/environ`, which is why it
+runs as another user. Runs in process, with only `modal` and the MCP SDK
+installed:
 
     pip install modal pytest 'mcp>=2.3,<3'
     pytest
@@ -40,11 +42,115 @@ class _Volume:
         pass
 
 
+class _Completed:
+    """What `subprocess.run` hands back; the command itself never ran."""
+
+    returncode = 0
+    stdout = "ok\n"
+    stderr = ""
+
+
+class _User:
+    """The `pwd` entry of a user, as much of it as `_bash_identity` reads."""
+
+    def __init__(self, uid: int, gid: int) -> None:
+        self.pw_uid = uid
+        self.pw_gid = gid
+
+
+def capture_run(monkeypatch) -> dict:
+    """Record how `subprocess.run` was called instead of running anything."""
+    calls: dict = {}
+
+    def run(*args, **kwargs):
+        calls["args"] = args
+        calls["kwargs"] = kwargs
+        return _Completed()
+
+    monkeypatch.setattr(modal_mcp.subprocess, "run", run)
+    monkeypatch.setattr(modal_mcp, "volume", _Volume())
+    return calls
+
+
 def run_bash(command: str) -> str:
     """Run `command` through the real `bash` tool and return its output."""
     server = modal_mcp.make_server()
     result = asyncio.run(server.call_tool("bash", {"command": command}))
     return result.structured_content["result"]
+
+
+def test_bash_env_names_the_user_bash_runs_as(monkeypatch) -> None:
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setenv("USER", "root")
+    monkeypatch.setenv("LOGNAME", "root")
+    for key, value in SECRETS.items():
+        monkeypatch.setenv(key, value)
+
+    env = modal_mcp._bash_env((4242, 4342))
+
+    assert env["USER"] == "agent"
+    assert env["LOGNAME"] == "agent"
+    assert env["HOME"] == modal_mcp.WORKSPACE
+    assert set(env) <= set(modal_mcp.BASH_ENV_KEYS) | {"HOME"}
+    for key in SECRETS:
+        assert key not in env, f"{key} must not be forwarded to bash"
+
+
+def test_bash_identity_is_none_when_the_server_is_not_root(monkeypatch) -> None:
+    def unexpected(name: str) -> None:
+        raise AssertionError(f"the user was looked up ({name}) although only root can change user")
+
+    monkeypatch.setattr(modal_mcp.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(modal_mcp.pwd, "getpwnam", unexpected)
+
+    assert modal_mcp._bash_identity() is None, "nothing to switch to without root"
+
+
+def test_bash_identity_is_the_agent_user_when_root(monkeypatch) -> None:
+    monkeypatch.setattr(modal_mcp.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(modal_mcp.pwd, "getpwnam", lambda name: _User(4242, 4342))
+
+    assert modal_mcp._bash_identity() == (4242, 4342)
+
+
+def test_bash_identity_is_none_when_the_image_has_no_such_user(monkeypatch) -> None:
+    def missing(name: str) -> None:
+        raise KeyError(name)
+
+    monkeypatch.setattr(modal_mcp.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(modal_mcp.pwd, "getpwnam", missing)
+
+    assert modal_mcp._bash_identity() is None
+
+
+def test_bash_runs_as_the_unprivileged_user(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: (4242, 4342))
+    calls = capture_run(monkeypatch)
+
+    output = run_bash("id")
+
+    assert output == "ok\n[exit 0]"
+    kwargs = calls["kwargs"]
+    assert kwargs["user"] == 4242, "the command must not run as the root server"
+    assert kwargs["group"] == 4342
+    assert kwargs["extra_groups"] == [], "root's supplementary groups must not follow the command"
+    assert kwargs["env"]["USER"] == "agent"
+    assert kwargs["env"]["LOGNAME"] == "agent"
+    assert kwargs["env"]["HOME"] == str(tmp_path)
+    assert kwargs["cwd"] == tmp_path.resolve()
+
+
+def test_bash_runs_as_its_own_user_without_the_agent_user(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: None)
+    calls = capture_run(monkeypatch)
+
+    run_bash("id")
+
+    kwargs = calls["kwargs"]
+    for key in ("user", "group", "extra_groups"):
+        assert key not in kwargs, f"a local run must not ask to switch {key} it cannot switch"
 
 
 def test_bash_env_copies_only_runtime_variables(monkeypatch) -> None:

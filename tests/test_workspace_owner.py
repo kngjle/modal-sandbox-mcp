@@ -1,0 +1,182 @@
+"""The workspace belongs to the user `bash` runs as, not to the root server.
+
+The server writes a file as root and a command runs as `agent`, so a file the
+server writes, and the directories it makes for it, are handed over; the workspace
+that an earlier deploy filled as root is handed over once when the container starts.
+A test never changes a real owner: `_chown` is replaced by a recorder, and the tree
+that is already the user's is checked against the ids a test file really has. Runs
+in process, with only `modal` and the MCP SDK installed:
+
+    pip install modal pytest 'mcp>=2.3,<3'
+    pytest
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+# Importing modal_mcp builds the app, volume and secret names, so the sandbox
+# must be named first. Nothing here is deployed or mounted.
+os.environ.setdefault("SANDBOX_NAME", "agent1")
+
+import modal_mcp
+
+# A user no file of a test run belongs to, so every entry looks like one to hand over.
+AGENT = (4242, 4342)
+
+
+class _Volume:
+    """A mounted volume that only counts the commits it was asked for."""
+
+    def __init__(self) -> None:
+        self.commits = 0
+
+    def commit(self) -> None:
+        self.commits += 1
+
+
+def record_chown(monkeypatch) -> list[Path]:
+    """Replace `_chown` with a recorder and return the list it fills."""
+    items: list[Path] = []
+    monkeypatch.setattr(modal_mcp, "_chown", lambda item, ids: items.append(item))
+    return items
+
+
+def call_tool(name: str, arguments: dict) -> str:
+    server = modal_mcp.make_server()
+    result = asyncio.run(server.call_tool(name, arguments))
+    return result.structured_content["result"]
+
+
+def test_claim_tree_hands_every_entry_over(monkeypatch, tmp_path) -> None:
+    root = tmp_path / "workspace"
+    (root / "repo").mkdir(parents=True)
+    (root / "repo" / "main.py").write_text("x", encoding="utf-8")
+    (root / "notes.txt").write_text("y", encoding="utf-8")
+    items = record_chown(monkeypatch)
+
+    changed = modal_mcp._claim_tree(root, AGENT)
+
+    assert changed == 4
+    assert set(items) == {root, root / "repo", root / "repo" / "main.py", root / "notes.txt"}
+
+
+def test_claim_tree_leaves_a_tree_that_is_already_the_users(monkeypatch, tmp_path) -> None:
+    root = tmp_path / "workspace"
+    (root / "repo").mkdir(parents=True)
+    (root / "repo" / "main.py").write_text("x", encoding="utf-8")
+    items = record_chown(monkeypatch)
+    mine = (os.getuid(), os.getgid())
+
+    changed = modal_mcp._claim_tree(root, mine)
+
+    assert changed == 0
+    assert items == [], "a workspace the user already owns costs no chown"
+
+
+def test_claim_chain_walks_up_to_the_workspace_and_no_further(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    nested = tmp_path / "project" / "src"
+    nested.mkdir(parents=True)
+    target = nested / "main.py"
+    target.write_text("x", encoding="utf-8")
+    items = record_chown(monkeypatch)
+    root = tmp_path.resolve()
+
+    modal_mcp._claim_chain(target, AGENT)
+
+    assert items == [root / "project" / "src" / "main.py", root / "project" / "src", root / "project", root]
+    assert root.parent not in items, "nothing outside the workspace changes hands"
+
+
+def test_write_file_hands_the_new_file_and_its_directories_over(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(modal_mcp, "volume", _Volume())
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
+    items = record_chown(monkeypatch)
+    root = tmp_path.resolve()
+
+    output = call_tool("write_file", {"path": "project/main.py", "content": "print(1)\n"})
+
+    assert (root / "project" / "main.py").read_text(encoding="utf-8") == "print(1)\n"
+    assert output.startswith("wrote 9 characters")
+    assert items == [root / "project" / "main.py", root / "project", root], (
+        "the file and the directory made for it must be the command's, or it cannot edit them"
+    )
+
+
+def test_edit_file_hands_the_file_over(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(modal_mcp, "volume", _Volume())
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
+    target = tmp_path / "main.py"
+    target.write_text("print(1)\n", encoding="utf-8")
+    items = record_chown(monkeypatch)
+
+    call_tool("edit_file", {"path": "main.py", "old_text": "print(1)", "new_text": "print(2)"})
+
+    assert target.read_text(encoding="utf-8") == "print(2)\n"
+    assert items == [tmp_path.resolve() / "main.py", tmp_path.resolve()]
+
+
+def test_write_file_leaves_ownership_alone_without_the_agent_user(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(modal_mcp, "volume", _Volume())
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: None)
+    items = record_chown(monkeypatch)
+
+    call_tool("write_file", {"path": "main.py", "content": "x"})
+
+    assert items == [], "with no user to switch to, the file stays the server's"
+
+
+def test_prepare_workspace_commits_only_when_it_changed_hands(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(modal_mcp, "_prepared", False)
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
+    volume = _Volume()
+    monkeypatch.setattr(modal_mcp, "volume", volume)
+    (tmp_path / "main.py").write_text("x", encoding="utf-8")
+    items = record_chown(monkeypatch)
+
+    modal_mcp._prepare_workspace()
+
+    assert items, "the workspace an earlier deploy wrote as root is handed over"
+    assert volume.commits == 1, "a new owner is a change the volume has to keep"
+
+    modal_mcp._prepare_workspace()
+
+    assert volume.commits == 1, "the walk belongs to the container's start, not to every request"
+
+
+def test_prepare_workspace_commits_nothing_when_the_tree_is_the_users(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(modal_mcp, "_prepared", False)
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: (os.getuid(), os.getgid()))
+    volume = _Volume()
+    monkeypatch.setattr(modal_mcp, "volume", volume)
+    (tmp_path / "main.py").write_text("x", encoding="utf-8")
+
+    modal_mcp._prepare_workspace()
+
+    assert volume.commits == 0
+
+
+def test_prepare_workspace_does_nothing_without_the_agent_user(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(modal_mcp, "_prepared", False)
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: None)
+    volume = _Volume()
+    monkeypatch.setattr(modal_mcp, "volume", volume)
+    items = record_chown(monkeypatch)
+
+    modal_mcp._prepare_workspace()
+
+    assert items == []
+    assert volume.commits == 0
