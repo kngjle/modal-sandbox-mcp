@@ -1,0 +1,119 @@
+"""A tool path starts at `~/workspace` and a tool reaches nothing outside it.
+
+The server runs as root with `/root` for a home, while a command runs as `agent`
+with `/home/agent`, where the volume is mounted; the workspace is `~/workspace`
+inside it. So `~` and `$HOME` in a tool path must mean that home, not the
+server's, and a relative path starts at the workspace; the home itself (`.ssh`,
+`.gitconfig`) stays out of reach. Runs in process, with only `modal` and the MCP
+SDK installed:
+
+    pip install modal pytest 'mcp>=2.3,<3'
+    pytest
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+# Importing modal_mcp builds the app, volume and secret names, so the sandbox
+# must be named first. Nothing here is deployed or mounted.
+os.environ.setdefault("SANDBOX_NAME", "agent1")
+
+import modal_mcp
+
+
+def mounted_home(monkeypatch, tmp_path) -> tuple[Path, Path]:
+    """A home with a workspace in it, as the container has: the volume and ~/workspace."""
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
+    return home.resolve(), workspace.resolve()
+
+
+def test_a_relative_path_starts_at_the_workspace(monkeypatch, tmp_path) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+
+    assert modal_mcp._resolve("project/main.py") == root / "project" / "main.py"
+    assert modal_mcp._resolve(".") == root
+    assert modal_mcp._resolve("") == root
+
+
+def test_tilde_is_the_command_home(monkeypatch, tmp_path) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+
+    assert modal_mcp._resolve("~/workspace/project/main.py") == root / "project" / "main.py"
+    assert modal_mcp._resolve("~/workspace") == root
+    assert modal_mcp._resolve("~/workspace/project") == root / "project"
+    assert modal_mcp._resolve("~/workspace/project") == modal_mcp._resolve("project"), (
+        "both spellings must name the same place"
+    )
+
+
+def test_dollar_home_is_the_command_home(monkeypatch, tmp_path) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+
+    assert modal_mcp._resolve("$HOME/workspace/project/main.py") == root / "project" / "main.py"
+    assert modal_mcp._resolve("${HOME}/workspace/project/main.py") == root / "project" / "main.py"
+    assert modal_mcp._resolve("$HOME/workspace") == root
+
+
+def test_an_absolute_workspace_path_is_inside(monkeypatch, tmp_path) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+
+    assert modal_mcp._resolve(str(root / "repo" / "main.py")) == root / "repo" / "main.py"
+    assert modal_mcp._resolve(str(root)) == root
+
+
+def test_the_home_itself_is_outside_the_workspace(monkeypatch, tmp_path) -> None:
+    home, _ = mounted_home(monkeypatch, tmp_path)
+
+    for path in ("~", "$HOME", "${HOME}", str(home)):
+        with pytest.raises(modal_mcp.ToolError):
+            modal_mcp._resolve(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/root/.ssh/id_rsa",
+        "/workspace/main.py",
+        str(Path("/home/agent/.gitconfig")),
+        "~/other",
+        "~/workspace/../.ssh/id_rsa",
+        "../escape.txt",
+        "project/../../escape.txt",
+    ],
+)
+def test_a_path_outside_the_workspace_is_refused(monkeypatch, tmp_path, path) -> None:
+    mounted_home(monkeypatch, tmp_path)
+
+    with pytest.raises(modal_mcp.ToolError):
+        modal_mcp._resolve(path)
+
+
+def test_a_symlink_leading_out_of_the_workspace_is_refused(monkeypatch, tmp_path) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("x", encoding="utf-8")
+    (root / "link").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(modal_mcp.ToolError):
+        modal_mcp._resolve("link/secret.txt")
+
+
+def test_a_tilde_inside_a_path_is_left_alone(monkeypatch, tmp_path) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+
+    assert modal_mcp._resolve("project/~draft/notes.md") == root / "project" / "~draft" / "notes.md", (
+        "only a leading ~ is a home, as in a shell"
+    )

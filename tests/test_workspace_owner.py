@@ -1,11 +1,12 @@
-"""The workspace belongs to the user `bash` runs as, not to the root server.
+"""The mounted home, workspace included, belongs to the user `bash` runs as, not root.
 
-The server writes a file as root and a command runs as `agent`, so a file the
-server writes, and the directories it makes for it, are handed over; the workspace
-that an earlier deploy filled as root is handed over once when the container starts.
-A test never changes a real owner: `_chown` is replaced by a recorder, and the tree
-that is already the user's is checked against the ids a test file really has. Runs
-in process, with only `modal` and the MCP SDK installed:
+The volume is mounted at `/home/agent`, so one tree holds the command's home and
+`~/workspace`. The server writes a file as root and a command runs as `agent`, so
+a file the server writes, and the directories it makes for it, are handed over; the
+home and workspace that an earlier deploy filled as root are handed over once when
+the container starts. A test never changes a real owner: `_chown` is replaced by a
+recorder, and the tree that is already the user's is checked against the ids a test
+file really has. Runs in process, with only `modal` and the MCP SDK installed:
 
     pip install modal pytest 'mcp>=2.3,<3'
     pytest
@@ -136,18 +137,25 @@ def test_write_file_leaves_ownership_alone_without_the_agent_user(monkeypatch, t
     assert items == [], "with no user to switch to, the file stays the server's"
 
 
-def test_prepare_workspace_commits_only_when_it_changed_hands(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+def test_prepare_workspace_makes_the_workspace_and_hands_the_home_over(monkeypatch, tmp_path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = home / "workspace"
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
     monkeypatch.setattr(modal_mcp, "_prepared", False)
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
     volume = _Volume()
     monkeypatch.setattr(modal_mcp, "volume", volume)
-    (tmp_path / "main.py").write_text("x", encoding="utf-8")
+    (home / ".gitconfig").write_text("x", encoding="utf-8")
     items = record_chown(monkeypatch)
 
     modal_mcp._prepare_workspace()
 
-    assert items, "the workspace an earlier deploy wrote as root is handed over"
+    assert workspace.is_dir(), "a workspace the volume does not have yet is made inside the home"
+    assert set(items) == {home, workspace, home / ".gitconfig"}, (
+        "the home (for caches) and the workspace are both handed over"
+    )
     assert volume.commits == 1, "a new owner is a change the volume has to keep"
 
     modal_mcp._prepare_workspace()
@@ -156,20 +164,28 @@ def test_prepare_workspace_commits_only_when_it_changed_hands(monkeypatch, tmp_p
 
 
 def test_prepare_workspace_commits_nothing_when_the_tree_is_the_users(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = home / "workspace"
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
     monkeypatch.setattr(modal_mcp, "_prepared", False)
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: (os.getuid(), os.getgid()))
     volume = _Volume()
     monkeypatch.setattr(modal_mcp, "volume", volume)
-    (tmp_path / "main.py").write_text("x", encoding="utf-8")
+    (home / "main.py").write_text("x", encoding="utf-8")
 
     modal_mcp._prepare_workspace()
 
     assert volume.commits == 0
 
 
-def test_prepare_workspace_does_nothing_without_the_agent_user(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+def test_prepare_workspace_makes_the_workspace_without_the_agent_user(monkeypatch, tmp_path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = home / "workspace"
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
     monkeypatch.setattr(modal_mcp, "_prepared", False)
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: None)
     volume = _Volume()
@@ -178,5 +194,24 @@ def test_prepare_workspace_does_nothing_without_the_agent_user(monkeypatch, tmp_
 
     modal_mcp._prepare_workspace()
 
+    assert workspace.is_dir(), "the workspace exists for the file tools even without the user"
+    assert items == []
+    assert volume.commits == 0
+
+
+def test_prepare_workspace_needs_the_mounted_home(monkeypatch, tmp_path) -> None:
+    home = tmp_path / "unmounted"
+    workspace = home / "workspace"
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
+    monkeypatch.setattr(modal_mcp, "_prepared", False)
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
+    volume = _Volume()
+    monkeypatch.setattr(modal_mcp, "volume", volume)
+    items = record_chown(monkeypatch)
+
+    modal_mcp._prepare_workspace()
+
+    assert not workspace.exists(), "without the mounted home nothing is made outside it"
     assert items == []
     assert volume.commits == 0

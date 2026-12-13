@@ -24,6 +24,10 @@ file has the client side.
 A command runs as an unprivileged user (`agent`, UID 1000) while the server stays
 root, so a command cannot read the server's own environment either: `/proc/<pid>`
 is its owner's, and `/proc/$PPID/environ` would otherwise hand over the token.
+
+The volume is mounted at that user's home, `/home/agent`, so the home itself
+(`.gitconfig`, npm and pip caches) and its `workspace` directory outlive the
+container. `HOME` is `/home/agent` and the workspace is `~/workspace`.
 """
 
 from __future__ import annotations
@@ -38,8 +42,6 @@ from typing import Annotated
 
 import modal
 
-WORKSPACE = "/workspace"
-
 # Who a command runs as. This server stays root because its environment holds the
 # token, and a process of the same user could read that environment back out of
 # /proc/$PPID/environ, where no allowlist reaches: a different user cannot read it
@@ -48,6 +50,14 @@ WORKSPACE = "/workspace"
 BASH_USER = "agent"
 BASH_UID = 1000
 BASH_GID = 1000
+
+# The volume is mounted here: this is the command user's home, so both the home
+# (caches, `.gitconfig`) and the workspace inside it are kept between containers.
+AGENT_HOME = "/home/agent"
+
+# What a command works in and the file tools look at: `~/workspace`, inside the
+# home above and so inside the volume. Projects live under it, one per directory.
+WORKSPACE = f"{AGENT_HOME}/workspace"
 
 # The sandbox this file deploys: its name, like `agent1`. It is required, so a
 # deploy can never land on some other sandbox's app, volume or secret by
@@ -89,7 +99,8 @@ image = (
     # UID; `bash` is the only thing that uses it, and the server keeps root.
     .run_commands(
         f"groupadd --gid {BASH_GID} {BASH_USER}",
-        f"useradd --uid {BASH_UID} --gid {BASH_GID} --shell /bin/bash --create-home {BASH_USER}",
+        f"useradd --uid {BASH_UID} --gid {BASH_GID} --shell /bin/bash --home-dir {AGENT_HOME}"
+        f" --create-home {BASH_USER}",
     )
 )
 
@@ -104,9 +115,9 @@ with image.imports():
     from mcp.server.transport_security import TransportSecuritySettings
     from pydantic import Field
 
-# Each sandbox keeps its own workspace, so agent1 and agent2 share nothing.
-# `from_name` only names the volume: Modal creates or finds it when this file is
-# deployed, not when it is imported.
+# Each sandbox keeps its own home and workspace, so agent1 and agent2 share
+# nothing. `from_name` only names the volume: Modal creates or finds it when this
+# file is deployed, not when it is imported.
 volume = modal.Volume.from_name(NAME, create_if_missing=True)
 
 # MCP_AUTH_TOKEN comes from this secret: never in the image, never in the source.
@@ -142,20 +153,44 @@ def _clip(text: str, head: int = 10_000) -> str:
     return f"{text[:head]}\n… [{len(text) - MAX_TEXT} characters cut] …\n{text[-(MAX_TEXT - head):]}"
 
 
+def _expand(path: str) -> str:
+    """`~` and `$HOME` as the command's home, which is not this server's `/root`.
+
+    Only a leading one is expanded, as a shell does: the server runs as root, so
+    `Path.expanduser()` would turn `~` into `/root`, outside the workspace.
+    """
+    for prefix in ("$HOME", "${HOME}"):
+        if path == prefix:
+            return AGENT_HOME
+        if path.startswith(prefix + "/"):
+            return AGENT_HOME + path[len(prefix) :]
+    if path == "~":
+        return AGENT_HOME
+    if path.startswith("~/"):
+        return AGENT_HOME + path[1:]
+    return path
+
+
 def _resolve(path: str) -> Path:
-    """`path` as a real path inside /workspace; anything landing outside is a tool error."""
+    """`path` as a real path inside the workspace; anything landing outside is a tool error.
+
+    A relative path starts at the workspace (`~/workspace`), and `~` or `$HOME`
+    start at the command's home (`/home/agent`), so `~/workspace/<repo>` and
+    `<repo>` name the same place. The home itself is outside the workspace and
+    refused: no tool reaches the home's dotfiles.
+    """
     root = Path(WORKSPACE).resolve()
-    target = Path(path).expanduser()
+    target = Path(_expand(path))
     if not target.is_absolute():
         target = root / target
     target = target.resolve()
     if target != root and root not in target.parents:
-        raise ToolError(f"path is outside the workspace: {path}")
+        raise ToolError(f"path is outside the workspace ({WORKSPACE}): {path}")
     return target
 
 
 def _relative(target: Path) -> str:
-    """`target` as the agent should see it: relative to /workspace."""
+    """`target` as the agent should see it: relative to the workspace."""
     root = Path(WORKSPACE).resolve()
     return "." if target == root else str(target.relative_to(root))
 
@@ -254,17 +289,29 @@ _prepared = False
 
 
 def _prepare_workspace() -> None:
-    """Give the whole workspace to `bash`'s user at container start, and commit it.
+    """Give the mounted home, workspace included, to `bash`'s user, and commit it.
+
+    The volume is mounted at `/home/agent`, so one tree holds the command's home
+    (caches, `.gitconfig`) and the workspace `~/workspace`. An earlier deploy left
+    that tree root's, and a command has to be able to write in both, so it is
+    handed over once when the container starts. A missing workspace is made here
+    too, inside the mounted home.
 
     Once per container: the walk is its whole cost, and no later request needs it.
     """
     global _prepared
+    if _prepared:
+        return
+    home = Path(AGENT_HOME)
+    if not home.is_dir():
+        return
+    workspace = Path(WORKSPACE)
+    workspace.mkdir(parents=True, exist_ok=True)
     ids = _bash_identity()
-    root = Path(WORKSPACE)
-    if _prepared or ids is None or not root.is_dir():
+    if ids is None:
         return
     _prepared = True
-    if _claim_tree(root, ids):
+    if _claim_tree(home, ids):
         volume.commit()
 
 
@@ -277,9 +324,10 @@ def _bash_env(identity: tuple[int, int] | None = None) -> dict[str, str]:
     then, not the root server it cannot become.
     """
     env = {key: os.environ[key] for key in BASH_ENV_KEYS if key in os.environ}
-    # ~ is the workspace, so `git config --global`, npm and pip caches land in
-    # the volume and are still there in the next container.
-    env["HOME"] = WORKSPACE
+    # ~ is the mounted home, not the server's /root: `git config --global`, npm and
+    # pip caches land in the volume and are still there in the next container, and
+    # ~/workspace is the part the file tools see.
+    env["HOME"] = AGENT_HOME
     if identity is not None:
         env["USER"] = BASH_USER
         env["LOGNAME"] = BASH_USER
@@ -291,18 +339,20 @@ def make_server() -> MCPServer:
     server = MCPServer(
         name=NAME,
         instructions=(
-            "/workspace is the persistent root workspace (also HOME), kept in a Modal Volume "
-            "and shared by every task and project, so files written here are still here in "
-            "the next container. Put each repository or project in its own subdirectory, "
-            "e.g. /workspace/<repo>, and never clone or init a repository directly in "
-            "/workspace itself. Tool paths are relative to /workspace."
+            "/home/agent is the persistent home, kept in a Modal Volume and also bash's HOME, "
+            "so ~/workspace (and caches, .gitconfig) are still here in the next container. "
+            "~/workspace (/home/agent/workspace) is the workspace shared by every task and "
+            "project: put each repository or project in its own subdirectory, e.g. "
+            "~/workspace/<repo>, and never clone or init a repository directly in ~/workspace "
+            "itself. Tool paths are inside ~/workspace: relative to it, or starting with "
+            "~/workspace/ or $HOME/workspace/."
         ),
     )
 
     @server.tool()
     def bash(
         command: Annotated[str, Field(description="The command line, run as `bash -lc`.")],
-        cwd: Annotated[str, Field(description="Directory to run it in, inside the workspace.")] = WORKSPACE,
+        cwd: Annotated[str, Field(description="Directory to run it in, inside ~/workspace.")] = WORKSPACE,
         timeout_s: Annotated[int, Field(description="Seconds before the command is killed (at most 600).")] = 60,
     ) -> str:
         """Run a bash command as the unprivileged `agent` user; returns stdout, stderr and the exit code."""
@@ -339,7 +389,7 @@ def make_server() -> MCPServer:
 
     @server.tool()
     def read_file(
-        path: Annotated[str, Field(description="File to read, relative to /workspace.")],
+        path: Annotated[str, Field(description="File to read, inside ~/workspace.")],
         offset: Annotated[int, Field(description="First line to return, counting from 1.")] = 1,
         limit: Annotated[int, Field(description="How many lines to return (at most 2000).")] = 200,
     ) -> str:
@@ -368,7 +418,7 @@ def make_server() -> MCPServer:
 
     @server.tool()
     def write_file(
-        path: Annotated[str, Field(description="File to write, relative to /workspace.")],
+        path: Annotated[str, Field(description="File to write, inside ~/workspace.")],
         content: Annotated[str, Field(description="The whole file contents.")],
     ) -> str:
         """Create or overwrite a text file in the workspace, making its directories."""
@@ -383,7 +433,7 @@ def make_server() -> MCPServer:
 
     @server.tool()
     def edit_file(
-        path: Annotated[str, Field(description="File to edit, relative to /workspace.")],
+        path: Annotated[str, Field(description="File to edit, inside ~/workspace.")],
         old_text: Annotated[str, Field(description="Text to replace; it must appear exactly once in the file.")],
         new_text: Annotated[str, Field(description="What to put in its place.")],
     ) -> str:
@@ -409,7 +459,7 @@ def make_server() -> MCPServer:
 
     @server.tool()
     def list_files(
-        path: Annotated[str, Field(description="Directory to list, relative to /workspace.")] = ".",
+        path: Annotated[str, Field(description="Directory to list, inside ~/workspace.")] = ".",
     ) -> str:
         """List a directory of the workspace, one entry per line, directories ending in '/'."""
         target = _resolve(path)
@@ -490,7 +540,7 @@ def build_app():
 
 @app.function(
     image=image,
-    volumes={WORKSPACE: volume},
+    volumes={AGENT_HOME: volume},
     secrets=[secret],
     # A container imports this file again to find `web`, and there the deploy
     # command's environment is gone: without the name, the import would stop with

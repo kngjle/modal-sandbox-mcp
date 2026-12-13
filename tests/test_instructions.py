@@ -1,9 +1,13 @@
-"""The server's `instructions` carry the one-project-per-directory rule.
+"""The server's `instructions` carry the home, the workspace and the one-project rule.
 
 The rule lives in `instructions` alone: a client that reads them (the MCP
 `initialize` handshake) hands it to the model, and the tool descriptions stay
-short instead of repeating it. Runs in process, with only `modal` and the MCP
-SDK installed:
+short instead of repeating it.
+
+The workspace is `~/workspace` inside the mounted home `/home/agent`: the server
+itself runs as root, so `~` in a tool path must mean that home, and the
+instructions say so. Runs in process, with only `modal` and the MCP SDK
+installed:
 
     pip install modal pytest 'mcp>=2.3,<3'
     pytest
@@ -30,19 +34,27 @@ def instructions() -> str:
     return modal_mcp.make_server().instructions or ""
 
 
-def test_workspace_is_the_persistent_root_shared_by_projects() -> None:
+def test_the_home_is_the_volume_and_the_workspace_is_inside_it() -> None:
     text = instructions()
-    assert "/workspace" in text
-    assert "Modal Volume" in text, "the instructions must say where the workspace is kept"
-    assert "HOME" in text, "bash runs with HOME=/workspace"
-    assert "relative to /workspace" in text
+    assert "/home/agent" in text, "the instructions must name the home `bash` runs with"
+    assert "/home/agent/workspace" in text, "the instructions must name the workspace in full"
+    assert "Modal Volume" in text, "the instructions must say where the home is kept"
+    assert "HOME" in text, "bash runs with HOME=/home/agent"
+
+
+def test_tool_paths_are_inside_the_workspace() -> None:
+    text = instructions()
+    assert "inside ~/workspace" in text, "the instructions must say where a tool path may point"
+    assert "~/workspace/" in text and "$HOME/workspace/" in text, (
+        "both spellings an agent may write must be named"
+    )
 
 
 def test_each_project_goes_in_its_own_subdirectory() -> None:
     text = instructions()
-    assert "/workspace/<" in text, "the instructions must show /workspace/<repo> as the place for a project"
+    assert "~/workspace/<" in text, "the instructions must show ~/workspace/<repo> as a project's place"
     lowered = text.lower()
-    assert "never clone or init" in lowered, "cloning straight into /workspace must be refused by the instructions"
+    assert "never clone or init" in lowered, "cloning straight into ~/workspace must be refused by the instructions"
 
 
 def test_tool_descriptions_do_not_repeat_the_rule() -> None:

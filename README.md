@@ -1,10 +1,10 @@
 # modal-sandbox-mcp
 
 A remote [MCP](https://modelcontextprotocol.io) server that gives a coding agent a real place to
-work: `/workspace`, a Modal Volume that outlives the container, with a shell and four file tools.
-Any Streamable HTTP MCP client connects with a URL and a Bearer token, so the agent can write code,
-run it, and come back to the same files in the next conversation — from any machine, with nothing
-installed locally.
+work: `~/workspace` (`/home/agent/workspace`) on a Modal Volume mounted at `/home/agent`, which
+outlives the container, with a shell and four file tools. Any Streamable HTTP MCP client connects
+with a URL and a Bearer token, so the agent can write code, run it, and come back to the same files
+in the next conversation — from any machine, with nothing installed locally.
 
 It is a single file (`modal_mcp.py`) deployed as one Modal function. The server is stateless (each
 request stands alone) and stops when nobody calls it, so idle time costs only the volume's storage.
@@ -17,7 +17,7 @@ sandboxes — `agent1`, `agent2` and so on, each with its own app, workspace and
 
 | Tool | What it does |
 | --- | --- |
-| `bash` | Runs a command with `bash -lc` as the unprivileged `agent` user in a directory of the workspace, returns stdout, stderr and the exit code. Killed after `timeout_s` (at most 600). |
+| `bash` | Runs a command with `bash -lc` as the unprivileged `agent` user in a directory of `~/workspace`, returns stdout, stderr and the exit code. Killed after `timeout_s` (at most 600). |
 | `read_file` | Reads a UTF-8 text file, one numbered line per line, with `offset`/`limit` for large files. |
 | `write_file` | Creates or overwrites a file, making its parent directories. |
 | `edit_file` | Replaces one exact piece of text that appears exactly once, leaving the rest of the file alone. |
@@ -25,27 +25,31 @@ sandboxes — `agent1`, `agent2` and so on, each with its own app, workspace and
 
 Around them:
 
-- **Paths are confined.** Every path is resolved first and must stay inside `/workspace`; `..`,
-  absolute paths elsewhere and symlinks pointing outside are tool errors, not requests to the host.
+- **Paths are confined.** Every path is resolved first and must stay inside `~/workspace`: a relative
+  path starts there, and `~/workspace/...` or `$HOME/workspace/...` start at the home, while `..`,
+  `/root`, the home itself (`~/.ssh`) and symlinks pointing outside are tool errors, not requests to
+  the host.
 - **Output is clipped.** A result over `MAX_TEXT` (30,000 characters) keeps its head and tail with a
   marker between, because every character is paid for again on the way to the model.
 - **Writes persist.** `volume.commit()` runs after every tool that changes the volume, so the next
   container reads back what the last one wrote.
-- **`~` is `/workspace`.** `bash` runs with `HOME=/workspace`, so `git config --global`, npm and pip
-  caches live in the volume too.
+- **`~` is `/home/agent`.** The volume is mounted at the command's home, and `bash` runs with
+  `HOME=/home/agent`, so `git config --global`, npm and pip caches live in the volume too — and so
+  does `~/workspace`, where the files are.
 - **`bash` runs as another user.** The server keeps root, and a command runs as `agent` (UID 1000, no
   supplementary groups), so it cannot read the server's own environment out of
   `/proc/$PPID/environ` either. Root-only steps are not a command's: put packages in the image.
-- **The workspace is the command's.** `/workspace` and everything in it belongs to `agent`: the tree
-  is handed over when the container starts, and `write_file`/`edit_file` hand over each file and
-  directory they make, so a command can edit and delete what the server wrote.
+- **The workspace is the command's.** `/home/agent` and everything in it belongs to `agent`: the tree
+  is handed over when the container starts (home and workspace both), and `write_file`/`edit_file`
+  hand over each file and directory they make, so a command can edit and delete what the server
+  wrote. A missing `~/workspace` is made at start.
 - **`bash` gets a small environment.** Only `PATH`, the locale (`LANG`, `LC_ALL`, `LC_CTYPE`), `TERM`,
   `TZ` and `TMPDIR` are copied from the container; `USER` and `LOGNAME` say `agent`, `HOME` is the
   workspace, and `MCP_AUTH_TOKEN` and `MODAL_*` are not passed to a command.
 - **One project per directory.** The server's `instructions`, sent in the MCP `initialize`
-  handshake, tell the agent that `/workspace` is the root shared by every project and that each
-  repository belongs in its own subdirectory (`/workspace/<repo>`) — never cloned or initialized
-  straight into `/workspace`. The rule lives there once; tool descriptions stay short.
+  handshake, tell the agent that `~/workspace` is shared by every project and that each repository
+  belongs in its own subdirectory (`~/workspace/<repo>`) — never cloned or initialized straight into
+  `~/workspace`. The rule lives there once; tool descriptions stay short.
 - **Only the token gets in.** Every request needs `Authorization: Bearer <token>`: 401 without it
   or with a wrong one, and 503 from a container whose secret has no `MCP_AUTH_TOKEN`.
 
@@ -177,11 +181,12 @@ fraction of a cent, so ordinary use stays well inside the credit. Current prices
 
 ## What to know
 
-**Files live in the volume.** Everything under `/workspace` persists in `<SANDBOX_NAME>-sandbox`
+**Files live in the volume.** Everything under `/home/agent` persists in `<SANDBOX_NAME>-sandbox`
 (`agent1-sandbox` for `agent1`); anything else in the container (apt packages, a venv outside the
-workspace) is gone when the container stops. Put what you need in the image, or inside
-`/workspace`. `modal volume ls agent1-sandbox` lists the volume and `modal volume get agent1-sandbox
-<path>` downloads a file.
+workspace) is gone when the container stops. The workspace is `~/workspace`, and the home's caches
+and `.gitconfig` are kept beside it. Put what you need in the image, or inside `/home/agent`.
+`modal volume ls agent1-sandbox` lists the volume and `modal volume get agent1-sandbox <path>`
+downloads a file.
 
 **Know your client's timeout.** Some clients give up on an MCP call after around 20 seconds, whatever
 `timeout_s` asks for, so keep commands under that and start long work in the background —
@@ -200,8 +205,9 @@ it — a masked token cannot be edited in place. The old token stops working at 
 `pip_install("mcp>=2.3,<3")` are at the top — add packages there to give the agent more to work
 with. Anything imported from those packages goes inside the `with image.imports():` block just
 below the image, which keeps `modal deploy` working on a machine where only `modal` is installed;
-the imports there are resolved in the image. `MAX_TEXT`, `MAX_FILE_BYTES` and the tool definitions
-are below them. `NAME = f"{SANDBOX_NAME}-sandbox"` is the app, volume, secret and server name all at
+the imports there are resolved in the image. `AGENT_HOME` (`/home/agent`, where the volume is
+mounted), `WORKSPACE` (`~/workspace`), `MAX_TEXT`, `MAX_FILE_BYTES` and the tool definitions are
+below them. `NAME = f"{SANDBOX_NAME}-sandbox"` is the app, volume, secret and server name all at
 once; changing it starts new objects, so the volume begins empty and the secret has to be created
 under the new name first.
 
@@ -220,11 +226,14 @@ pytest
 ```
 
 Nothing is deployed and nothing reaches Modal. `tests/test_instructions.py` loads the server in
-process with `SANDBOX_NAME=agent1` and checks that `instructions` carry the rule that each project
-goes in its own subdirectory, that the five tools are listed, and that no tool description repeats
-the rule. `tests/test_bash_env.py` checks the environment a command gets and the user it runs as.
-`tests/test_workspace_owner.py` replaces the `chown` with a recorder and checks that the workspace,
-a written file and its directories change hands, and that a workspace already owned costs no write.
+process with `SANDBOX_NAME=agent1` and checks that `instructions` carry the home and workspace, that
+each project goes in its own subdirectory, that the five tools are listed, and that no tool
+description repeats the rule. `tests/test_paths.py` checks that `_resolve` expands `~/workspace`,
+`$HOME/workspace` and relative paths to the workspace, and refuses the home, `/root` and `..`.
+`tests/test_bash_env.py` checks the environment a command gets (`HOME=/home/agent`) and the user it
+runs as. `tests/test_workspace_owner.py` replaces the `chown` with a recorder and checks that the
+mounted home, the workspace made in it, a written file and its directories change hands, and that a
+tree already owned costs no write.
 `tests/test_deploy_sh.py` runs `deploy.sh` with a fake `modal` first on `PATH`: name and
 flag validation, the secret created once and kept on the next run, `--rotate-token`, and every
 failure path.
