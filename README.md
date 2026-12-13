@@ -33,6 +33,9 @@ Around them:
   container reads back what the last one wrote.
 - **`~` is `/workspace`.** `bash` runs with `HOME=/workspace`, so `git config --global`, npm and pip
   caches live in the volume too.
+- **`bash` gets a small environment.** Only `PATH`, the locale (`LANG`, `LC_ALL`, `LC_CTYPE`), `TERM`,
+  `TZ`, `TMPDIR`, `USER` and `LOGNAME` are copied from the container, and `HOME` is the workspace;
+  `MCP_AUTH_TOKEN` and `MODAL_*` are not passed to a command.
 - **One project per directory.** The server's `instructions`, sent in the MCP `initialize`
   handshake, tell the agent that `/workspace` is the root shared by every project and that each
   repository belongs in its own subdirectory (`/workspace/<repo>`) — never cloned or initialized

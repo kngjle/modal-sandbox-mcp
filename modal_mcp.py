@@ -92,6 +92,21 @@ volume = modal.Volume.from_name(NAME, create_if_missing=True)
 # MCP_AUTH_TOKEN comes from this secret: never in the image, never in the source.
 secret = modal.Secret.from_name(NAME)
 
+# What `bash` inherits from this process. The container's environment also holds
+# MCP_AUTH_TOKEN and the MODAL_* variables; a command the model types must not be
+# able to read them, so only these are copied, and only when they are set.
+BASH_ENV_KEYS = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+)
+
 # A result longer than this is cut in the middle. Models rarely need all of a
 # 2 MB log, and every character is paid for again on the way to the model.
 MAX_TEXT = 30_000
@@ -137,6 +152,19 @@ def _output(exit_code: int, stdout: str, stderr: str) -> str:
     return _clip("\n".join(parts))
 
 
+def _bash_env() -> dict[str, str]:
+    """The environment `bash` runs with: a few runtime variables and `HOME`.
+
+    `os.environ` as a whole is not forwarded: it carries the token from the
+    secret and Modal's own `MODAL_*` variables, which a command must not read.
+    """
+    env = {key: os.environ[key] for key in BASH_ENV_KEYS if key in os.environ}
+    # ~ is the workspace, so `git config --global`, npm and pip caches land in
+    # the volume and are still there in the next container.
+    env["HOME"] = WORKSPACE
+    return env
+
+
 def make_server() -> MCPServer:
     """The MCP server and its five tools. Built once per container."""
     server = MCPServer(
@@ -165,9 +193,7 @@ def make_server() -> MCPServer:
             done = subprocess.run(
                 ["bash", "-lc", command],
                 cwd=workdir,
-                # ~ is the workspace, so `git config --global`, npm and pip caches
-                # land in the volume and are still there in the next container.
-                env={**os.environ, "HOME": WORKSPACE},
+                env=_bash_env(),
                 # A command that asks a question would otherwise wait forever.
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
