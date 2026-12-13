@@ -44,8 +44,8 @@ Around them:
   hand over each file and directory they make, so a command can edit and delete what the server
   wrote. A missing `~/workspace` is made at start.
 - **`bash` gets a small environment.** Only `PATH`, the locale (`LANG`, `LC_ALL`, `LC_CTYPE`), `TERM`,
-  `TZ` and `TMPDIR` are copied from the container; `USER` and `LOGNAME` say `agent`, `HOME` is the
-  workspace, and `MCP_AUTH_TOKEN` and `MODAL_*` are not passed to a command.
+  `TZ` and `TMPDIR` are copied from the container; `USER` and `LOGNAME` say `agent`, `HOME` is
+  `/home/agent`, and `MCP_AUTH_TOKEN` and `MODAL_*` are not passed to a command.
 - **One project per directory.** The server's `instructions`, sent in the MCP `initialize`
   handshake, tell the agent that `~/workspace` is shared by every project and that each repository
   belongs in its own subdirectory (`~/workspace/<repo>`) — never cloned or initialized straight into
