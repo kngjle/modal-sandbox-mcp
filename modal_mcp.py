@@ -57,7 +57,10 @@ AGENT_HOME = "/home/agent"
 
 # What a command works in and the file tools look at: `~/workspace`, inside the
 # home above and so inside the volume. Projects live under it, one per directory.
-WORKSPACE = f"{AGENT_HOME}/workspace"
+# The name is kept apart because the containment root is pinned to it — the home
+# plus this name — while `~/workspace` itself is a path a command can re-point.
+WORKSPACE_NAME = "workspace"
+WORKSPACE = f"{AGENT_HOME}/{WORKSPACE_NAME}"
 
 # The sandbox this file deploys: its name, like `agent1`. It is required, so a
 # deploy can never land on some other sandbox's app, volume or secret by
@@ -171,15 +174,40 @@ def _expand(path: str) -> str:
     return path
 
 
+def _workspace_path() -> Path:
+    """`~/workspace` pinned: the mounted home plus the workspace's name.
+
+    The workspace is a directory inside the home the command user owns, so a
+    command can rename it and leave a symlink there. `Path(WORKSPACE).resolve()`
+    would then hand that link's target out as the boundary; the home does not move
+    and is the volume's, so the boundary is built from it and never resolved
+    through the workspace.
+    """
+    return Path(AGENT_HOME).resolve() / WORKSPACE_NAME
+
+
+def _workspace_root() -> Path:
+    """The workspace root; refused while that path is a symlink instead of a directory."""
+    root = _workspace_path()
+    if root.is_symlink():
+        raise ToolError(
+            f"the workspace ({WORKSPACE}) is a symlink, not a directory, so nothing outside "
+            "it is reached through it: remove it with bash (rm ~/workspace) and make a real one"
+        )
+    return root
+
+
 def _resolve(path: str) -> Path:
     """`path` as a real path inside the workspace; anything landing outside is a tool error.
 
     A relative path starts at the workspace (`~/workspace`), and `~` or `$HOME`
     start at the command's home (`/home/agent`), so `~/workspace/<repo>` and
     `<repo>` name the same place. The home itself is outside the workspace and
-    refused: no tool reaches the home's dotfiles.
+    refused: no tool reaches the home's dotfiles. The root is the pinned one
+    (`_workspace_root`), so a workspace swapped for a symlink is refused rather
+    than becoming the boundary.
     """
-    root = Path(WORKSPACE).resolve()
+    root = _workspace_root()
     target = Path(_expand(path))
     if not target.is_absolute():
         target = root / target
@@ -190,8 +218,8 @@ def _resolve(path: str) -> Path:
 
 
 def _relative(target: Path) -> str:
-    """`target` as the agent should see it: relative to the workspace."""
-    root = Path(WORKSPACE).resolve()
+    """`target` as the agent should see it: relative to the pinned workspace root."""
+    root = _workspace_path()
     return "." if target == root else str(target.relative_to(root))
 
 
@@ -253,7 +281,11 @@ def _claim_chain(target: Path, ids: tuple[int, int]) -> None:
     A file the server writes is root's, and a directory root made is not one
     `bash` can add to; both are handed over, one stat each on the way up.
     """
-    root = Path(WORKSPACE).resolve()
+    root = _workspace_path()
+    if root.is_symlink():
+        # The workspace was swapped for a symlink after the file was resolved:
+        # nothing changes hands, least of all through the link.
+        return
     item = target
     while True:
         _hand_over(item, ids)
@@ -295,7 +327,8 @@ def _prepare_workspace() -> None:
     (caches, `.gitconfig`) and the workspace `~/workspace`. An earlier deploy left
     that tree root's, and a command has to be able to write in both, so it is
     handed over once when the container starts. A missing workspace is made here
-    too, inside the mounted home.
+    too, inside the mounted home, and one a command left as a symlink is replaced
+    by a real directory rather than followed.
 
     Once per container: the walk is its whole cost, and no later request needs it.
     """
@@ -305,7 +338,14 @@ def _prepare_workspace() -> None:
     home = Path(AGENT_HOME)
     if not home.is_dir():
         return
-    workspace = Path(WORKSPACE)
+    workspace = _workspace_path()
+    if workspace.is_symlink():
+        # A command renamed ~/workspace and left a link in its place. The link goes
+        # and a real directory takes its place, so the file tools have a workspace
+        # again and nothing at all is made or handed over through the link; what it
+        # pointed at is untouched.
+        print(f"{WORKSPACE} was a symlink — removing it and making a real workspace directory.")
+        workspace.unlink()
     workspace.mkdir(parents=True, exist_ok=True)
     ids = _bash_identity()
     if ids is None:
@@ -356,7 +396,16 @@ def make_server() -> MCPServer:
         timeout_s: Annotated[int, Field(description="Seconds before the command is killed (at most 600).")] = 60,
     ) -> str:
         """Run a bash command as the unprivileged `agent` user; returns stdout, stderr and the exit code."""
-        workdir = _resolve(cwd)
+        try:
+            workdir = _resolve(cwd)
+        except ToolError:
+            # A workspace swapped for a symlink is refused as a directory; the home
+            # still may be one, so a command can put a real workspace back
+            # (`rm ~/workspace && mkdir ~/workspace`) instead of the sandbox staying
+            # unusable until the next container.
+            if cwd != WORKSPACE:
+                raise
+            workdir = Path(AGENT_HOME)
         if not workdir.is_dir():
             raise ToolError(f"not a directory: {cwd}")
         limit = max(1, min(int(timeout_s), 600))
@@ -423,7 +472,7 @@ def make_server() -> MCPServer:
     ) -> str:
         """Create or overwrite a text file in the workspace, making its directories."""
         target = _resolve(path)
-        if target == Path(WORKSPACE).resolve() or target.is_dir():
+        if target == _workspace_root() or target.is_dir():
             raise ToolError(f"not a file path: {path}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")

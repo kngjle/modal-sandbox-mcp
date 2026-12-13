@@ -18,6 +18,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
@@ -72,11 +74,28 @@ def capture_run(monkeypatch) -> dict:
     return calls
 
 
-def run_bash(command: str) -> str:
+def run_bash(command: str, cwd: str | None = None) -> str:
     """Run `command` through the real `bash` tool and return its output."""
     server = modal_mcp.make_server()
-    result = asyncio.run(server.call_tool("bash", {"command": command}))
+    arguments = {"command": command} if cwd is None else {"command": command, "cwd": cwd}
+    result = asyncio.run(server.call_tool("bash", arguments))
     return result.structured_content["result"]
+
+
+def swap_workspace_for_a_symlink(workspace: Path, target: Path) -> None:
+    """What a command can do in ~/workspace: rename it away, leave a symlink there."""
+    workspace.rmdir()
+    workspace.symlink_to(target, target_is_directory=True)
+
+
+def mounted_workspace(monkeypatch, tmp_path) -> Path:
+    """A home with a workspace in it, as the container has; returns the workspace."""
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
+    return workspace.resolve()
 
 
 def test_bash_env_names_the_user_bash_runs_as(monkeypatch) -> None:
@@ -124,7 +143,7 @@ def test_bash_identity_is_none_when_the_image_has_no_such_user(monkeypatch) -> N
 
 
 def test_bash_runs_as_the_unprivileged_user(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    workspace = mounted_workspace(monkeypatch, tmp_path)
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: (4242, 4342))
     calls = capture_run(monkeypatch)
 
@@ -138,11 +157,11 @@ def test_bash_runs_as_the_unprivileged_user(monkeypatch, tmp_path) -> None:
     assert kwargs["env"]["USER"] == "agent"
     assert kwargs["env"]["LOGNAME"] == "agent"
     assert kwargs["env"]["HOME"] == modal_mcp.AGENT_HOME, "~ is the command's home, not the server's /root"
-    assert kwargs["cwd"] == tmp_path.resolve(), "a command starts in the workspace"
+    assert kwargs["cwd"] == workspace, "a command starts in the workspace"
 
 
 def test_bash_runs_as_its_own_user_without_the_agent_user(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    mounted_workspace(monkeypatch, tmp_path)
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: None)
     calls = capture_run(monkeypatch)
 
@@ -184,7 +203,7 @@ def test_bash_env_skips_unset_variables(monkeypatch) -> None:
 
 
 def test_secrets_are_not_visible_to_bash(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    mounted_workspace(monkeypatch, tmp_path)
     for key, value in SECRETS.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(modal_mcp, "volume", _Volume())
@@ -197,7 +216,7 @@ def test_secrets_are_not_visible_to_bash(monkeypatch, tmp_path) -> None:
 
 
 def test_runtime_variables_reach_bash(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    mounted_workspace(monkeypatch, tmp_path)
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
     monkeypatch.setenv("LANG", "ko_KR.UTF-8")
     monkeypatch.setenv("TERM", "xterm-256color")
@@ -208,3 +227,30 @@ def test_runtime_variables_reach_bash(monkeypatch, tmp_path) -> None:
 
     expected = f"/usr/local/bin:/usr/bin:/bin|ko_KR.UTF-8|xterm-256color|{modal_mcp.AGENT_HOME}"
     assert output.splitlines()[0] == expected
+
+
+def test_bash_starts_in_the_home_when_the_workspace_is_a_symlink(monkeypatch, tmp_path) -> None:
+    """The workspace is refused, but the home still is one: a command can put a real workspace back."""
+    workspace = mounted_workspace(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    swap_workspace_for_a_symlink(workspace, outside)
+    calls = capture_run(monkeypatch)
+
+    output = run_bash("rm ~/workspace && mkdir ~/workspace")
+
+    assert output == "ok\n[exit 0]"
+    assert calls["kwargs"]["cwd"] == Path(modal_mcp.AGENT_HOME), "a command runs where it can repair the workspace"
+
+
+def test_bash_refuses_a_working_directory_inside_a_symlinked_workspace(monkeypatch, tmp_path) -> None:
+    workspace = mounted_workspace(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    swap_workspace_for_a_symlink(workspace, outside)
+    calls = capture_run(monkeypatch)
+
+    with pytest.raises(modal_mcp.ToolError, match="symlink"):
+        run_bash("id", cwd="~/workspace")
+
+    assert "args" not in calls, "nothing ran in a directory reached through the link"

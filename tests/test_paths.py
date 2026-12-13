@@ -13,6 +13,7 @@ SDK installed:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -37,6 +38,19 @@ def mounted_home(monkeypatch, tmp_path) -> tuple[Path, Path]:
     monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
     monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
     return home.resolve(), workspace.resolve()
+
+
+def call_tool(name: str, arguments: dict) -> str:
+    """One MCP tool, as the client would call it; a ToolError comes back as one."""
+    server = modal_mcp.make_server()
+    result = asyncio.run(server.call_tool(name, arguments))
+    return result.structured_content["result"]
+
+
+def swap_workspace_for_a_symlink(workspace: Path, target: Path) -> None:
+    """What a command can do in ~/workspace: rename it away, leave a symlink there."""
+    workspace.rmdir()
+    workspace.symlink_to(target, target_is_directory=True)
 
 
 def test_a_relative_path_starts_at_the_workspace(monkeypatch, tmp_path) -> None:
@@ -116,4 +130,52 @@ def test_a_tilde_inside_a_path_is_left_alone(monkeypatch, tmp_path) -> None:
 
     assert modal_mcp._resolve("project/~draft/notes.md") == root / "project" / "~draft" / "notes.md", (
         "only a leading ~ is a home, as in a shell"
+    )
+
+
+def test_a_workspace_replaced_by_a_symlink_is_refused(monkeypatch, tmp_path) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("x", encoding="utf-8")
+    swap_workspace_for_a_symlink(root, outside)
+
+    for path in (".", "", "secret.txt", str(outside / "secret.txt"), "~/workspace/project"):
+        with pytest.raises(modal_mcp.ToolError, match="symlink"):
+            modal_mcp._resolve(path)
+
+
+def test_a_workspace_symlinked_inside_the_home_is_refused_too(monkeypatch, tmp_path) -> None:
+    """Resolving the workspace would make its target the boundary; the pinned root does not."""
+    home, root = mounted_home(monkeypatch, tmp_path)
+    elsewhere = home / "elsewhere"
+    (elsewhere / "repo").mkdir(parents=True)
+    swap_workspace_for_a_symlink(root, elsewhere)
+
+    with pytest.raises(modal_mcp.ToolError, match="symlink"):
+        modal_mcp._resolve("repo")
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("bash", {"command": "cat ../outside/secret.txt", "cwd": "."}),
+        ("read_file", {"path": "secret.txt"}),
+        ("write_file", {"path": "secret.txt", "content": "overwritten"}),
+        ("edit_file", {"path": "secret.txt", "old_text": "x", "new_text": "y"}),
+        ("list_files", {"path": "."}),
+    ],
+)
+def test_the_file_tools_refuse_a_workspace_replaced_by_a_symlink(monkeypatch, tmp_path, tool, arguments) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside", encoding="utf-8")
+    swap_workspace_for_a_symlink(root, outside)
+
+    with pytest.raises(modal_mcp.ToolError, match="symlink"):
+        call_tool(tool, arguments)
+
+    assert (outside / "secret.txt").read_text(encoding="utf-8") == "outside", (
+        "nothing outside the workspace is read or written once the root is a symlink"
     )

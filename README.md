@@ -29,6 +29,9 @@ Around them:
   path starts there, and `~/workspace/...` or `$HOME/workspace/...` start at the home, while `..`,
   `/root`, the home itself (`~/.ssh`) and symlinks pointing outside are tool errors, not requests to
   the host.
+- **The workspace root is pinned.** A command owns the home and can rename `~/workspace`, so the
+  boundary is `/home/agent/workspace` itself and never where that path points: a symlink sitting
+  there is a tool error rather than a new root, and the next container puts a real directory back.
 - **Output is clipped.** A result over `MAX_TEXT` (30,000 characters) keeps its head and tail with a
   marker between, because every character is paid for again on the way to the model.
 - **Writes persist.** `volume.commit()` runs after every tool that changes the volume, so the next
@@ -229,11 +232,12 @@ Nothing is deployed and nothing reaches Modal. `tests/test_instructions.py` load
 process with `SANDBOX_NAME=agent1` and checks that `instructions` carry the home and workspace, that
 each project goes in its own subdirectory, that the five tools are listed, and that no tool
 description repeats the rule. `tests/test_paths.py` checks that `_resolve` expands `~/workspace`,
-`$HOME/workspace` and relative paths to the workspace, and refuses the home, `/root` and `..`.
-`tests/test_bash_env.py` checks the environment a command gets (`HOME=/home/agent`) and the user it
+`$HOME/workspace` and relative paths to the workspace, and refuses the home, `/root`, `..` and a
+workspace a command has replaced with a symlink — for every tool. `tests/test_bash_env.py` checks the
+environment a command gets (`HOME=/home/agent`) and the user it
 runs as. `tests/test_workspace_owner.py` replaces the `chown` with a recorder and checks that the
-mounted home, the workspace made in it, a written file and its directories change hands, and that a
-tree already owned costs no write.
+mounted home, the workspace made in it, a written file and its directories change hands, that a
+tree already owned costs no write, and that nothing changes hands through a symlinked workspace.
 `tests/test_deploy_sh.py` runs `deploy.sh` with a fake `modal` first on `PATH`: name and
 flag validation, the secret created once and kept on the next run, `--rotate-token`, and every
 failure path.

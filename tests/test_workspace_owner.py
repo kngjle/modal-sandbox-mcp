@@ -55,6 +55,16 @@ def call_tool(name: str, arguments: dict) -> str:
     return result.structured_content["result"]
 
 
+def mounted_home(monkeypatch, tmp_path) -> tuple[Path, Path]:
+    """A home with a workspace in it, as the container has; returns both."""
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
+    return home.resolve(), workspace.resolve()
+
+
 def test_claim_tree_hands_every_entry_over(monkeypatch, tmp_path) -> None:
     root = tmp_path / "workspace"
     (root / "repo").mkdir(parents=True)
@@ -82,26 +92,40 @@ def test_claim_tree_leaves_a_tree_that_is_already_the_users(monkeypatch, tmp_pat
 
 
 def test_claim_chain_walks_up_to_the_workspace_and_no_further(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
-    nested = tmp_path / "project" / "src"
+    _, root = mounted_home(monkeypatch, tmp_path)
+    nested = root / "project" / "src"
     nested.mkdir(parents=True)
     target = nested / "main.py"
     target.write_text("x", encoding="utf-8")
     items = record_chown(monkeypatch)
-    root = tmp_path.resolve()
 
     modal_mcp._claim_chain(target, AGENT)
 
-    assert items == [root / "project" / "src" / "main.py", root / "project" / "src", root / "project", root]
+    assert items == [target, nested, root / "project", root]
     assert root.parent not in items, "nothing outside the workspace changes hands"
 
 
+def test_claim_chain_hands_nothing_over_through_a_symlinked_workspace(monkeypatch, tmp_path) -> None:
+    """A command can swap the workspace for a link; the walk up stops before it."""
+    _, root = mounted_home(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    (outside / "dir").mkdir(parents=True)
+    target = outside / "dir" / "main.py"
+    target.write_text("x", encoding="utf-8")
+    root.rmdir()
+    root.symlink_to(outside, target_is_directory=True)
+    items = record_chown(monkeypatch)
+
+    modal_mcp._claim_chain(target, AGENT)
+
+    assert items == [], "nothing behind a symlinked workspace root is given to the command user"
+
+
 def test_write_file_hands_the_new_file_and_its_directories_over(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    _, root = mounted_home(monkeypatch, tmp_path)
     monkeypatch.setattr(modal_mcp, "volume", _Volume())
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
     items = record_chown(monkeypatch)
-    root = tmp_path.resolve()
 
     output = call_tool("write_file", {"path": "project/main.py", "content": "print(1)\n"})
 
@@ -113,21 +137,21 @@ def test_write_file_hands_the_new_file_and_its_directories_over(monkeypatch, tmp
 
 
 def test_edit_file_hands_the_file_over(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    _, root = mounted_home(monkeypatch, tmp_path)
     monkeypatch.setattr(modal_mcp, "volume", _Volume())
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
-    target = tmp_path / "main.py"
+    target = root / "main.py"
     target.write_text("print(1)\n", encoding="utf-8")
     items = record_chown(monkeypatch)
 
     call_tool("edit_file", {"path": "main.py", "old_text": "print(1)", "new_text": "print(2)"})
 
     assert target.read_text(encoding="utf-8") == "print(2)\n"
-    assert items == [tmp_path.resolve() / "main.py", tmp_path.resolve()]
+    assert items == [target, root]
 
 
 def test_write_file_leaves_ownership_alone_without_the_agent_user(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(tmp_path))
+    mounted_home(monkeypatch, tmp_path)
     monkeypatch.setattr(modal_mcp, "volume", _Volume())
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: None)
     items = record_chown(monkeypatch)
@@ -215,3 +239,27 @@ def test_prepare_workspace_needs_the_mounted_home(monkeypatch, tmp_path) -> None
     assert not workspace.exists(), "without the mounted home nothing is made outside it"
     assert items == []
     assert volume.commits == 0
+
+
+def test_prepare_workspace_puts_a_real_directory_back_for_a_symlinked_workspace(monkeypatch, tmp_path) -> None:
+    """A command that swapped ~/workspace for a link costs itself the link, not the home."""
+    home, root = mounted_home(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept.txt").write_text("x", encoding="utf-8")
+    (home / ".gitconfig").write_text("x", encoding="utf-8")
+    root.rmdir()
+    root.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(modal_mcp, "_prepared", False)
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
+    volume = _Volume()
+    monkeypatch.setattr(modal_mcp, "volume", volume)
+    items = record_chown(monkeypatch)
+
+    modal_mcp._prepare_workspace()
+
+    assert root.is_dir() and not root.is_symlink(), "the workspace is a real directory again"
+    assert list(root.iterdir()) == [], "nothing is created through the link it replaced"
+    assert (outside / "kept.txt").read_text(encoding="utf-8") == "x", "what the link pointed at is untouched"
+    assert set(items) == {home, root, home / ".gitconfig"}, "the home and the new workspace are the command's"
+    assert volume.commits == 1
