@@ -25,6 +25,12 @@ A command runs as an unprivileged user (`agent`, UID 1000) while the server stay
 root, so a command cannot read the server's own environment either: `/proc/<pid>`
 is its owner's, and `/proc/$PPID/environ` would otherwise hand over the token.
 
+The file tools do not follow a symlink. The workspace is opened as a directory
+descriptor from the mounted home, and every component of a path is opened from
+the descriptor above it with `O_NOFOLLOW`, so a link — inside the workspace or
+outside it — is refused by the kernel, and a command cannot swap one in between
+a check and the use of the path.
+
 The volume is mounted at that user's home, `/home/agent`, so the home itself
 (`.gitconfig`, npm and pip caches) and its `workspace` directory outlive the
 container. `HOME` is `/home/agent` and the workspace is `~/workspace`.
@@ -32,11 +38,15 @@ container. `HOME` is `/home/agent` and the workspace is `~/workspace`.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hmac
 import os
 import pwd
 import re
+import stat
 import subprocess
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Annotated
 
@@ -46,7 +56,7 @@ import modal
 # token, and a process of the same user could read that environment back out of
 # /proc/$PPID/environ, where no allowlist reaches: a different user cannot read it
 # at all, so `bash` runs as `agent`. The workspace belongs to this user too (see
-# `_hand_to_bash`), and so does everything `bash` creates.
+# `_fchown` and `_prepare_workspace`), and so does everything `bash` creates.
 BASH_USER = "agent"
 BASH_UID = 1000
 BASH_GID = 1000
@@ -148,6 +158,13 @@ MAX_TEXT = 30_000
 # Files above this are not read whole; bash with rg/sed narrows the read instead.
 MAX_FILE_BYTES = 4 * 1024 * 1024
 
+# How every directory a file tool opens is opened: read-only, as a directory, and
+# never through a symlink. One component of a path is opened from the descriptor
+# of the directory above it with these flags, so a link at any depth — inside the
+# workspace or out of it — is refused by the kernel (ELOOP) instead of followed,
+# and no command can swap one in between a check and the use of the path.
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
 
 def _clip(text: str, head: int = 10_000) -> str:
     """`text` kept whole if short, otherwise its head and tail with a marker between."""
@@ -156,71 +173,257 @@ def _clip(text: str, head: int = 10_000) -> str:
     return f"{text[:head]}\n… [{len(text) - MAX_TEXT} characters cut] …\n{text[-(MAX_TEXT - head):]}"
 
 
+def _home_path() -> Path:
+    """The mounted home as a real path: the anchor the workspace is opened from.
+
+    The home is the volume's mount point and root's, so a command can neither
+    rename it nor leave a link in its place; the workspace inside it is the
+    command's own subdirectory. Every boundary is built from the home and opened
+    from it, never resolved through the workspace.
+    """
+    return Path(AGENT_HOME).resolve()
+
+
+def _workspace_path() -> Path:
+    """`~/workspace` pinned: the mounted home plus the workspace's name."""
+    return _home_path() / WORKSPACE_NAME
+
+
 def _expand(path: str) -> str:
     """`~` and `$HOME` as the command's home, which is not this server's `/root`.
 
     Only a leading one is expanded, as a shell does: the server runs as root, so
-    `Path.expanduser()` would turn `~` into `/root`, outside the workspace.
+    `Path.expanduser()` would turn `~` into `/root`, outside the workspace. The
+    home is the one the workspace is opened from, so `~/workspace/<x>` and the
+    absolute spelling of it name the same place.
     """
+    home = str(_home_path())
     for prefix in ("$HOME", "${HOME}"):
         if path == prefix:
-            return AGENT_HOME
+            return home
         if path.startswith(prefix + "/"):
-            return AGENT_HOME + path[len(prefix) :]
+            return home + path[len(prefix) :]
     if path == "~":
-        return AGENT_HOME
+        return home
     if path.startswith("~/"):
-        return AGENT_HOME + path[1:]
+        return home + path[1:]
     return path
 
 
-def _workspace_path() -> Path:
-    """`~/workspace` pinned: the mounted home plus the workspace's name.
-
-    The workspace is a directory inside the home the command user owns, so a
-    command can rename it and leave a symlink there. `Path(WORKSPACE).resolve()`
-    would then hand that link's target out as the boundary; the home does not move
-    and is the volume's, so the boundary is built from it and never resolved
-    through the workspace.
-    """
-    return Path(AGENT_HOME).resolve() / WORKSPACE_NAME
-
-
-def _workspace_root() -> Path:
-    """The workspace root; refused while that path is a symlink instead of a directory."""
-    root = _workspace_path()
-    if root.is_symlink():
-        raise ToolError(
-            f"the workspace ({WORKSPACE}) is a symlink, not a directory, so nothing outside "
-            "it is reached through it: remove it with bash (rm ~/workspace) and make a real one"
-        )
-    return root
-
-
-def _resolve(path: str) -> Path:
-    """`path` as a real path inside the workspace; anything landing outside is a tool error.
+def _components(path: str) -> tuple[str, ...]:
+    """`path` as components below the workspace, checked without touching the disk.
 
     A relative path starts at the workspace (`~/workspace`), and `~` or `$HOME`
     start at the command's home (`/home/agent`), so `~/workspace/<repo>` and
     `<repo>` name the same place. The home itself is outside the workspace and
-    refused: no tool reaches the home's dotfiles. The root is the pinned one
-    (`_workspace_root`), so a workspace swapped for a symlink is refused rather
-    than becoming the boundary.
+    refused: no file tool reaches the home's dotfiles. `..` is folded here, so a
+    name outside the workspace cannot be built; nothing is looked up, because a
+    symlink is settled by the open that follows, not by this check.
     """
-    root = _workspace_root()
-    target = Path(_expand(path))
-    if not target.is_absolute():
-        target = root / target
-    target = target.resolve()
-    if target != root and root not in target.parents:
+    root = str(_workspace_path())
+    text = _expand(path)
+    if not os.path.isabs(text):
+        text = os.path.join(root, text)
+    normalized = os.path.normpath(text)
+    if "\0" in normalized:
+        raise ToolError(f"not a usable path: {path}")
+    if normalized == root:
+        return ()
+    prefix = root + os.sep
+    if not normalized.startswith(prefix):
         raise ToolError(f"path is outside the workspace ({WORKSPACE}): {path}")
-    return target
+    return tuple(normalized[len(prefix) :].split(os.sep))
 
 
-def _relative(target: Path) -> str:
-    """`target` as the agent should see it: relative to the pinned workspace root."""
-    root = _workspace_path()
-    return "." if target == root else str(target.relative_to(root))
+def _resolve(path: str) -> Path:
+    """`path` as a name below the pinned workspace root, built without resolving it.
+
+    Nothing is looked up here: the tools open the components one at a time from
+    the root's descriptor, which is what keeps a symlink out of the way. `bash`
+    uses this for the directory it starts in, after opening the same way.
+    """
+    return _workspace_path().joinpath(*_components(path))
+
+
+def _relative(parts: Sequence[str]) -> str:
+    """How the agent sees a path below the workspace: relative to it."""
+    return "/".join(parts) or "."
+
+
+def _is_symlink(parent_fd: int, name: str) -> bool:
+    """Whether `name` in `parent_fd` is a symlink, without following it.
+
+    Asked only after an open was refused, to say why: a directory opened with
+    `O_NOFOLLOW` is refused with `ENOTDIR` whether the entry is a link or a plain
+    file, and the answer makes the error say which.
+    """
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _opening_error(error: OSError, parent_fd: int, name: str, shown: str) -> ToolError:
+    """One tool error for a component that cannot be opened: a link, or the wrong kind."""
+    if error.errno == errno.ELOOP or (error.errno == errno.ENOTDIR and _is_symlink(parent_fd, name)):
+        return ToolError(
+            f"{shown} is a symlink; the file tools do not follow one "
+            f"(bash can reach through it, e.g. `ls -l {shown}`)"
+        )
+    if error.errno == errno.ENOTDIR:
+        return ToolError(f"not a directory: {shown}")
+    if error.errno == errno.EISDIR:
+        return ToolError(f"not a file: {shown}")
+    return ToolError(f"cannot open {shown}: {error.strerror}")
+
+
+def _fchown(fd: int) -> None:
+    """Give the open file or directory `fd` to `bash`'s user, when there is one.
+
+    The server runs as root and a command does not, so what the server makes would
+    otherwise be root's, which a command can read but not edit or delete. A mount
+    that refuses the change leaves it as it is; the command reports its own
+    permission error if it needs to write there.
+    """
+    ids = _bash_identity()
+    if ids is None:
+        return
+    try:
+        os.fchown(fd, ids[0], ids[1])
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _root_fd(*, create: bool = False) -> Iterator[int]:
+    """The workspace root as a directory descriptor, opened from the pinned home.
+
+    The workspace's name is opened relative to the home's descriptor and without
+    following a symlink, so a workspace a command renamed and replaced with a link
+    is refused instead of becoming the boundary, and the descriptor stays on the
+    directory it named however that name changes afterwards. With `create`, a
+    missing workspace is made first (and handed to `bash`'s user), so a fresh
+    volume works even before `_prepare_workspace` has run for it.
+    """
+    try:
+        home_fd = os.open(_home_path(), _DIRECTORY)
+    except OSError as error:
+        raise ToolError(f"the home ({AGENT_HOME}) is not mounted: {error.strerror}") from None
+    try:
+        made = False
+        if create:
+            try:
+                os.mkdir(WORKSPACE_NAME, dir_fd=home_fd)
+                made = True
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise ToolError(f"cannot make the workspace ({WORKSPACE}): {error.strerror}") from None
+        try:
+            fd = os.open(WORKSPACE_NAME, _DIRECTORY, dir_fd=home_fd)
+        except FileNotFoundError:
+            raise ToolError(
+                f"the workspace ({WORKSPACE}) does not exist; make one with bash (mkdir ~/workspace)"
+            ) from None
+        except OSError as error:
+            if _is_symlink(home_fd, WORKSPACE_NAME):
+                raise ToolError(
+                    f"the workspace ({WORKSPACE}) is a symlink, not a directory, so nothing "
+                    "outside it is reached through it: remove it with bash (rm ~/workspace) "
+                    "and make a real one"
+                ) from None
+            raise ToolError(f"cannot open the workspace ({WORKSPACE}): {error.strerror}") from None
+        try:
+            if made:
+                _fchown(fd)
+            yield fd
+        finally:
+            os.close(fd)
+    finally:
+        os.close(home_fd)
+
+
+@contextlib.contextmanager
+def _directory_fd(root_fd: int, parts: Sequence[str], *, create: bool = False) -> Iterator[int]:
+    """The directory `parts` deep below `root_fd`, opened one component at a time.
+
+    Each step is opened relative to the descriptor of the directory above it and
+    without following a symlink, so a link at any depth is refused by the kernel
+    rather than followed. With `create`, a missing component is made first and
+    handed to `bash`'s user, so a command can add to the directories a write made.
+    What this call opens is closed on the way out; `root_fd` is the caller's.
+    """
+    opened: list[int] = []
+    fd = root_fd
+    try:
+        for index, name in enumerate(parts):
+            shown = "/".join(parts[: index + 1])
+            made = False
+            if create:
+                try:
+                    os.mkdir(name, dir_fd=fd)
+                    made = True
+                except FileExistsError:
+                    pass
+                except OSError as error:
+                    raise _opening_error(error, fd, name, shown) from None
+            try:
+                fd = os.open(name, _DIRECTORY, dir_fd=fd)
+            except FileNotFoundError:
+                raise ToolError(f"not a directory: {shown}") from None
+            except OSError as error:
+                raise _opening_error(error, fd, name, shown) from None
+            opened.append(fd)
+            if made:
+                _fchown(fd)
+        yield fd
+    finally:
+        for component_fd in reversed(opened):
+            os.close(component_fd)
+
+
+def _open_in(parent_fd: int, name: str, flags: int, shown: str, mode: int = 0o666) -> int:
+    """Open the file `name` in `parent_fd`, never through a symlink; caller closes it.
+
+    `O_NOFOLLOW` joins whatever `flags` the tool needs, so a link in the file's
+    place is refused by the kernel instead of followed to whatever it points at,
+    and the descriptor is the real file from then on. `mode` matters only when the
+    file is created, and keeps a written file `0644` as before under the root's
+    umask rather than the `0777` `os.open` would otherwise ask for.
+    """
+    try:
+        return os.open(name, flags | os.O_NOFOLLOW, mode, dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise ToolError(f"not a file: {shown}") from None
+    except OSError as error:
+        raise _opening_error(error, parent_fd, name, shown) from None
+
+
+def _directory(path: str) -> Path:
+    """`path` as the directory it names under the workspace, opened and then closed.
+
+    What `bash` starts in: the directory is opened from the root like any other
+    path, so a link is refused here too, and the name that was opened is the path
+    handed to the command.
+    """
+    parts = _components(path)
+    with _root_fd() as root_fd, _directory_fd(root_fd, parts):
+        return _workspace_path().joinpath(*parts)
+
+
+def _read_fd(fd: int) -> bytes:
+    """Everything at `fd`, from where it is to its end."""
+    chunks: list[bytes] = []
+    while chunk := os.read(fd, 1 << 20):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _write_fd(fd: int, data: bytes) -> None:
+    """`data` written in full at `fd`'s position."""
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
 
 
 def _output(exit_code: int, stdout: str, stderr: str) -> str:
@@ -275,26 +478,6 @@ def _hand_over(item: Path, ids: tuple[int, int]) -> int:
     return 1
 
 
-def _claim_chain(target: Path, ids: tuple[int, int]) -> None:
-    """Give `target` and the directories above it, up to the workspace, to `ids`.
-
-    A file the server writes is root's, and a directory root made is not one
-    `bash` can add to; both are handed over, one stat each on the way up.
-    """
-    root = _workspace_path()
-    if root.is_symlink():
-        # The workspace was swapped for a symlink after the file was resolved:
-        # nothing changes hands, least of all through the link.
-        return
-    item = target
-    while True:
-        _hand_over(item, ids)
-        parent = item.parent
-        if item == root or parent == item or (parent != root and root not in parent.parents):
-            return
-        item = parent
-
-
 def _claim_tree(root: Path, ids: tuple[int, int]) -> int:
     """Give `root` and everything already in it to `ids`; returns how many changed.
 
@@ -308,13 +491,6 @@ def _claim_tree(root: Path, ids: tuple[int, int]) -> int:
         for name in (*dirnames, *filenames):
             changed += _hand_over(Path(dirpath) / name, ids)
     return changed
-
-
-def _hand_to_bash(target: Path) -> None:
-    """When the server is root, leave `target` and its directories to `bash`'s user."""
-    ids = _bash_identity()
-    if ids is not None:
-        _claim_chain(target, ids)
 
 
 _prepared = False
@@ -397,7 +573,7 @@ def make_server() -> MCPServer:
     ) -> str:
         """Run a bash command as the unprivileged `agent` user; returns stdout, stderr and the exit code."""
         try:
-            workdir = _resolve(cwd)
+            workdir = _directory(cwd)
         except ToolError:
             # A workspace swapped for a symlink is refused as a directory; the home
             # still may be one, so a command can put a real workspace back
@@ -406,8 +582,8 @@ def make_server() -> MCPServer:
             if cwd != WORKSPACE:
                 raise
             workdir = Path(AGENT_HOME)
-        if not workdir.is_dir():
-            raise ToolError(f"not a directory: {cwd}")
+            if not workdir.is_dir():
+                raise ToolError(f"not a directory: {cwd}") from None
         limit = max(1, min(int(timeout_s), 600))
         identity = _bash_identity()
         # Root's environment is readable by /proc/$PPID/environ to any process of
@@ -443,26 +619,36 @@ def make_server() -> MCPServer:
         limit: Annotated[int, Field(description="How many lines to return (at most 2000).")] = 200,
     ) -> str:
         """Read a UTF-8 text file from the workspace, one numbered line per line."""
-        target = _resolve(path)
-        if not target.is_file():
+        parts = _components(path)
+        if not parts:
             raise ToolError(f"not a file: {path}")
-        size = target.stat().st_size
-        if size > MAX_FILE_BYTES:
-            raise ToolError(
-                f"{path} is {size / 1024 / 1024:.1f} MB; read part of it with bash, "
-                "e.g. rg -n 'pattern' <file> or sed -n '1,200p' <file>"
-            )
-        raw = target.read_bytes()
+        shown = _relative(parts)
+        # O_NONBLOCK only keeps a fifo in the file's place from hanging the open;
+        # a regular file ignores it and anything else is refused by the fstat below.
+        with _root_fd() as root_fd, _directory_fd(root_fd, parts[:-1]) as parent_fd:
+            fd = _open_in(parent_fd, parts[-1], os.O_RDONLY | os.O_NONBLOCK, shown)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ToolError(f"not a regular file: {shown}")
+                if info.st_size > MAX_FILE_BYTES:
+                    raise ToolError(
+                        f"{shown} is {info.st_size / 1024 / 1024:.1f} MB; read part of it with bash, "
+                        "e.g. rg -n 'pattern' <file> or sed -n '1,200p' <file>"
+                    )
+                raw = _read_fd(fd)
+            finally:
+                os.close(fd)
         if b"\0" in raw[:8192]:
-            raise ToolError(f"{path} looks binary ({size} bytes)")
+            raise ToolError(f"{shown} looks binary ({info.st_size} bytes)")
         lines = raw.decode("utf-8", errors="replace").splitlines()
         start = max(1, int(offset))
         count = max(1, min(int(limit), 2000))
         window = lines[start - 1 : start - 1 + count]
         if not window:
-            return f"{_relative(target)} has {len(lines)} lines; nothing at or after line {start}"
+            return f"{shown} has {len(lines)} lines; nothing at or after line {start}"
         numbered = "\n".join(f"{start + i:>5}\t{line}" for i, line in enumerate(window))
-        header = f"{_relative(target)} — lines {start}-{start + len(window) - 1} of {len(lines)}"
+        header = f"{shown} — lines {start}-{start + len(window) - 1} of {len(lines)}"
         return _clip(f"{header}\n{numbered}")
 
     @server.tool()
@@ -471,14 +657,20 @@ def make_server() -> MCPServer:
         content: Annotated[str, Field(description="The whole file contents.")],
     ) -> str:
         """Create or overwrite a text file in the workspace, making its directories."""
-        target = _resolve(path)
-        if target == _workspace_root() or target.is_dir():
+        parts = _components(path)
+        if not parts:
             raise ToolError(f"not a file path: {path}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        _hand_to_bash(target)
+        shown = _relative(parts)
+        data = content.encode("utf-8")
+        with _root_fd(create=True) as root_fd, _directory_fd(root_fd, parts[:-1], create=True) as parent_fd:
+            fd = _open_in(parent_fd, parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, shown)
+            try:
+                _write_fd(fd, data)
+                _fchown(fd)
+            finally:
+                os.close(fd)
         volume.commit()
-        return f"wrote {len(content)} characters to {_relative(target)} ({target.stat().st_size} bytes)"
+        return f"wrote {len(content)} characters to {shown} ({len(data)} bytes)"
 
     @server.tool()
     def edit_file(
@@ -489,38 +681,58 @@ def make_server() -> MCPServer:
         """Replace one exact piece of text in a file, leaving the rest of it alone."""
         if old_text == "":
             raise ToolError("old_text must not be empty")
-        target = _resolve(path)
-        if not target.is_file():
+        parts = _components(path)
+        if not parts:
             raise ToolError(f"not a file: {path}")
-        text = target.read_text(encoding="utf-8", errors="replace")
-        hits = text.count(old_text)
-        if hits == 0:
-            raise ToolError(f"old_text was not found in {_relative(target)}")
-        if hits > 1:
-            raise ToolError(
-                f"old_text appears {hits} times in {_relative(target)}; "
-                "include more of the surrounding text so it is unique"
-            )
-        target.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
-        _hand_to_bash(target)
+        shown = _relative(parts)
+        needle = old_text.encode("utf-8")
+        with _root_fd() as root_fd, _directory_fd(root_fd, parts[:-1]) as parent_fd:
+            fd = _open_in(parent_fd, parts[-1], os.O_RDWR, shown)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ToolError(f"not a regular file: {shown}")
+                text = _read_fd(fd)
+                hits = text.count(needle)
+                if hits == 0:
+                    raise ToolError(f"old_text was not found in {shown}")
+                if hits > 1:
+                    raise ToolError(
+                        f"old_text appears {hits} times in {shown}; "
+                        "include more of the surrounding text so it is unique"
+                    )
+                # The descriptor is the file that was opened: writing back through
+                # it cannot land in whatever a symlink or a rename put in its place.
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                _write_fd(fd, text.replace(needle, new_text.encode("utf-8"), 1))
+                _fchown(fd)
+            finally:
+                os.close(fd)
         volume.commit()
-        return f"edited {_relative(target)}: replaced 1 occurrence of {len(old_text)} characters"
+        return f"edited {shown}: replaced 1 occurrence of {len(old_text)} characters"
 
     @server.tool()
     def list_files(
         path: Annotated[str, Field(description="Directory to list, inside ~/workspace.")] = ".",
     ) -> str:
         """List a directory of the workspace, one entry per line, directories ending in '/'."""
-        target = _resolve(path)
-        if not target.is_dir():
-            raise ToolError(f"not a directory: {path}")
-        entries = sorted(target.iterdir(), key=lambda entry: (entry.is_file(), entry.name.lower()))
-        if not entries:
-            return f"{_relative(target)}: (empty)"
-        lines = [f"{entry.name}/" if entry.is_dir() else entry.name for entry in entries[:1000]]
-        if len(entries) > len(lines):
-            lines.append(f"… [{len(entries) - len(lines)} more entries cut]")
-        return _clip(f"{_relative(target)}:\n" + "\n".join(lines))
+        parts = _components(path)
+        shown = _relative(parts)
+        with (
+            _root_fd() as root_fd,
+            _directory_fd(root_fd, parts) as dir_fd,
+            # A link is neither a directory nor a file here: the tools would not
+            # follow it, so it is listed by its own name, without a slash.
+            os.scandir(dir_fd) as scan,
+        ):
+            found = [(entry.is_dir(follow_symlinks=False), entry.name) for entry in scan]
+        found.sort(key=lambda entry: (not entry[0], entry[1].lower()))
+        if not found:
+            return f"{shown}: (empty)"
+        lines = [name + "/" if is_dir else name for is_dir, name in found[:1000]]
+        if len(found) > len(lines):
+            lines.append(f"… [{len(found) - len(lines)} more entries cut]")
+        return _clip(f"{shown}:\n" + "\n".join(lines))
 
     return server
 

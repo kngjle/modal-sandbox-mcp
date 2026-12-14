@@ -4,7 +4,9 @@ The server runs as root with `/root` for a home, while a command runs as `agent`
 with `/home/agent`, where the volume is mounted; the workspace is `~/workspace`
 inside it. So `~` and `$HOME` in a tool path must mean that home, not the
 server's, and a relative path starts at the workspace; the home itself (`.ssh`,
-`.gitconfig`) stays out of reach. Runs in process, with only `modal` and the MCP
+`.gitconfig`) stays out of reach. A path is kept as components below the pinned
+root and opened one component at a time, so what a symlink in it does is checked
+here at the level of the tool. Runs in process, with only `modal` and the MCP
 SDK installed:
 
     pip install modal pytest 'mcp>=2.3,<3'
@@ -56,6 +58,7 @@ def swap_workspace_for_a_symlink(workspace: Path, target: Path) -> None:
 def test_a_relative_path_starts_at_the_workspace(monkeypatch, tmp_path) -> None:
     _, root = mounted_home(monkeypatch, tmp_path)
 
+    assert modal_mcp._components("project/main.py") == ("project", "main.py")
     assert modal_mcp._resolve("project/main.py") == root / "project" / "main.py"
     assert modal_mcp._resolve(".") == root
     assert modal_mcp._resolve("") == root
@@ -85,6 +88,17 @@ def test_an_absolute_workspace_path_is_inside(monkeypatch, tmp_path) -> None:
 
     assert modal_mcp._resolve(str(root / "repo" / "main.py")) == root / "repo" / "main.py"
     assert modal_mcp._resolve(str(root)) == root
+    assert modal_mcp._components(str(root)) == ()
+
+
+def test_dotdot_is_folded_before_the_workspace_is_entered(monkeypatch, tmp_path) -> None:
+    _, root = mounted_home(monkeypatch, tmp_path)
+
+    assert modal_mcp._components("project/../main.py") == ("main.py",)
+    assert modal_mcp._components("project/src/../../main.py") == ("main.py",), (
+        "a path that walks back inside the workspace is inside it"
+    )
+    assert modal_mcp._resolve("project/src/../../main.py") == root / "main.py"
 
 
 def test_the_home_itself_is_outside_the_workspace(monkeypatch, tmp_path) -> None:
@@ -92,7 +106,7 @@ def test_the_home_itself_is_outside_the_workspace(monkeypatch, tmp_path) -> None
 
     for path in ("~", "$HOME", "${HOME}", str(home)):
         with pytest.raises(modal_mcp.ToolError):
-            modal_mcp._resolve(path)
+            modal_mcp._components(path)
 
 
 @pytest.mark.parametrize(
@@ -111,18 +125,28 @@ def test_a_path_outside_the_workspace_is_refused(monkeypatch, tmp_path, path) ->
     mounted_home(monkeypatch, tmp_path)
 
     with pytest.raises(modal_mcp.ToolError):
-        modal_mcp._resolve(path)
+        modal_mcp._components(path)
 
 
-def test_a_symlink_leading_out_of_the_workspace_is_refused(monkeypatch, tmp_path) -> None:
-    _, root = mounted_home(monkeypatch, tmp_path)
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("read_file", {"path": "../outside/secret.txt"}),
+        ("write_file", {"path": "/root/.ssh/id_rsa", "content": "x"}),
+        ("edit_file", {"path": "/workspace/main.py", "old_text": "x", "new_text": "y"}),
+        ("list_files", {"path": "~/other"}),
+    ],
+)
+def test_a_tool_refuses_a_path_outside_the_workspace(monkeypatch, tmp_path, tool, arguments) -> None:
+    mounted_home(monkeypatch, tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "secret.txt").write_text("x", encoding="utf-8")
-    (root / "link").symlink_to(outside, target_is_directory=True)
+    (outside / "secret.txt").write_text("outside", encoding="utf-8")
 
-    with pytest.raises(modal_mcp.ToolError):
-        modal_mcp._resolve("link/secret.txt")
+    with pytest.raises(modal_mcp.ToolError, match="outside the workspace"):
+        call_tool(tool, arguments)
+
+    assert (outside / "secret.txt").read_text(encoding="utf-8") == "outside"
 
 
 def test_a_tilde_inside_a_path_is_left_alone(monkeypatch, tmp_path) -> None:
@@ -133,27 +157,15 @@ def test_a_tilde_inside_a_path_is_left_alone(monkeypatch, tmp_path) -> None:
     )
 
 
-def test_a_workspace_replaced_by_a_symlink_is_refused(monkeypatch, tmp_path) -> None:
-    _, root = mounted_home(monkeypatch, tmp_path)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "secret.txt").write_text("x", encoding="utf-8")
-    swap_workspace_for_a_symlink(root, outside)
-
-    for path in (".", "", "secret.txt", str(outside / "secret.txt"), "~/workspace/project"):
-        with pytest.raises(modal_mcp.ToolError, match="symlink"):
-            modal_mcp._resolve(path)
-
-
 def test_a_workspace_symlinked_inside_the_home_is_refused_too(monkeypatch, tmp_path) -> None:
-    """Resolving the workspace would make its target the boundary; the pinned root does not."""
+    """The name is opened from the home without following a link, wherever it points."""
     home, root = mounted_home(monkeypatch, tmp_path)
     elsewhere = home / "elsewhere"
     (elsewhere / "repo").mkdir(parents=True)
     swap_workspace_for_a_symlink(root, elsewhere)
 
     with pytest.raises(modal_mcp.ToolError, match="symlink"):
-        modal_mcp._resolve("repo")
+        call_tool("list_files", {"path": "repo"})
 
 
 @pytest.mark.parametrize(

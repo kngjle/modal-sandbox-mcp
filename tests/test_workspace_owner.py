@@ -2,11 +2,12 @@
 
 The volume is mounted at `/home/agent`, so one tree holds the command's home and
 `~/workspace`. The server writes a file as root and a command runs as `agent`, so
-a file the server writes, and the directories it makes for it, are handed over; the
-home and workspace that an earlier deploy filled as root are handed over once when
-the container starts. A test never changes a real owner: `_chown` is replaced by a
-recorder, and the tree that is already the user's is checked against the ids a test
-file really has. Runs in process, with only `modal` and the MCP SDK installed:
+a file the server writes, and the directories it makes for it, are handed over
+through their descriptor as they are made; the home and workspace that an earlier
+deploy filled as root are handed over once when the container starts. A test never
+changes a real owner: `_chown` and `os.fchown` are replaced by recorders, and the
+tree that is already the user's is checked against the ids a test file really has.
+Runs in process, with only `modal` and the MCP SDK installed:
 
     pip install modal pytest 'mcp>=2.3,<3'
     pytest
@@ -47,6 +48,21 @@ def record_chown(monkeypatch) -> list[Path]:
     items: list[Path] = []
     monkeypatch.setattr(modal_mcp, "_chown", lambda item, ids: items.append(item))
     return items
+
+
+def record_fchown(monkeypatch) -> list[tuple[Path, tuple[int, int]]]:
+    """Replace `os.fchown` with a recorder that names the descriptor's file.
+
+    A tool hands over what it just opened, so the descriptor is the only handle it
+    has; `/proc/self/fd` turns it back into the path for the assertion.
+    """
+    calls: list[tuple[Path, tuple[int, int]]] = []
+
+    def fchown(fd: int, uid: int, gid: int) -> None:
+        calls.append((Path(os.readlink(f"/proc/self/fd/{fd}")), (uid, gid)))
+
+    monkeypatch.setattr(modal_mcp.os, "fchown", fchown)
+    return calls
 
 
 def call_tool(name: str, arguments: dict) -> str:
@@ -91,48 +107,18 @@ def test_claim_tree_leaves_a_tree_that_is_already_the_users(monkeypatch, tmp_pat
     assert items == [], "a workspace the user already owns costs no chown"
 
 
-def test_claim_chain_walks_up_to_the_workspace_and_no_further(monkeypatch, tmp_path) -> None:
-    _, root = mounted_home(monkeypatch, tmp_path)
-    nested = root / "project" / "src"
-    nested.mkdir(parents=True)
-    target = nested / "main.py"
-    target.write_text("x", encoding="utf-8")
-    items = record_chown(monkeypatch)
-
-    modal_mcp._claim_chain(target, AGENT)
-
-    assert items == [target, nested, root / "project", root]
-    assert root.parent not in items, "nothing outside the workspace changes hands"
-
-
-def test_claim_chain_hands_nothing_over_through_a_symlinked_workspace(monkeypatch, tmp_path) -> None:
-    """A command can swap the workspace for a link; the walk up stops before it."""
-    _, root = mounted_home(monkeypatch, tmp_path)
-    outside = tmp_path / "outside"
-    (outside / "dir").mkdir(parents=True)
-    target = outside / "dir" / "main.py"
-    target.write_text("x", encoding="utf-8")
-    root.rmdir()
-    root.symlink_to(outside, target_is_directory=True)
-    items = record_chown(monkeypatch)
-
-    modal_mcp._claim_chain(target, AGENT)
-
-    assert items == [], "nothing behind a symlinked workspace root is given to the command user"
-
-
 def test_write_file_hands_the_new_file_and_its_directories_over(monkeypatch, tmp_path) -> None:
     _, root = mounted_home(monkeypatch, tmp_path)
     monkeypatch.setattr(modal_mcp, "volume", _Volume())
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
-    items = record_chown(monkeypatch)
+    calls = record_fchown(monkeypatch)
 
     output = call_tool("write_file", {"path": "project/main.py", "content": "print(1)\n"})
 
     assert (root / "project" / "main.py").read_text(encoding="utf-8") == "print(1)\n"
     assert output.startswith("wrote 9 characters")
-    assert items == [root / "project" / "main.py", root / "project", root], (
-        "the file and the directory made for it must be the command's, or it cannot edit them"
+    assert calls == [(root / "project", AGENT), (root / "project" / "main.py", AGENT)], (
+        "the directory made for the file, and the file, must be the command's"
     )
 
 
@@ -142,23 +128,37 @@ def test_edit_file_hands_the_file_over(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
     target = root / "main.py"
     target.write_text("print(1)\n", encoding="utf-8")
-    items = record_chown(monkeypatch)
+    calls = record_fchown(monkeypatch)
 
     call_tool("edit_file", {"path": "main.py", "old_text": "print(1)", "new_text": "print(2)"})
 
     assert target.read_text(encoding="utf-8") == "print(2)\n"
-    assert items == [target, root]
+    assert calls == [(target, AGENT)]
+
+
+def test_write_file_hands_over_the_workspace_it_makes(monkeypatch, tmp_path) -> None:
+    """A volume whose workspace is missing gets one that the command can write in."""
+    _, root = mounted_home(monkeypatch, tmp_path)
+    root.rmdir()
+    monkeypatch.setattr(modal_mcp, "volume", _Volume())
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
+    calls = record_fchown(monkeypatch)
+
+    call_tool("write_file", {"path": "main.py", "content": "x"})
+
+    assert root.is_dir()
+    assert calls == [(root, AGENT), (root / "main.py", AGENT)]
 
 
 def test_write_file_leaves_ownership_alone_without_the_agent_user(monkeypatch, tmp_path) -> None:
     mounted_home(monkeypatch, tmp_path)
     monkeypatch.setattr(modal_mcp, "volume", _Volume())
     monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: None)
-    items = record_chown(monkeypatch)
+    calls = record_fchown(monkeypatch)
 
     call_tool("write_file", {"path": "main.py", "content": "x"})
 
-    assert items == [], "with no user to switch to, the file stays the server's"
+    assert calls == [], "with no user to switch to, the file stays the server's"
 
 
 def test_prepare_workspace_makes_the_workspace_and_hands_the_home_over(monkeypatch, tmp_path) -> None:

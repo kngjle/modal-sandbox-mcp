@@ -25,12 +25,16 @@ sandboxes — `agent1`, `agent2` and so on, each with its own app, workspace and
 
 Around them:
 
-- **Paths are confined.** Every path is resolved first and must stay inside `~/workspace`: a relative
-  path starts there, and `~/workspace/...` or `$HOME/workspace/...` start at the home, while `..`,
-  `/root`, the home itself (`~/.ssh`) and symlinks pointing outside are tool errors, not requests to
-  the host.
-- **The workspace root is pinned.** A command owns the home and can rename `~/workspace`, so the
-  boundary is `/home/agent/workspace` itself and never where that path points: a symlink sitting
+- **Paths are opened, not resolved.** Each tool opens `~/workspace` as a directory descriptor from
+  the mounted home (`O_DIRECTORY | O_NOFOLLOW`) and then opens every component of the path relative
+  to the descriptor above it, also without following a symlink. A link anywhere in a path — even one
+  that points back inside the workspace — is a tool error, and a command that swaps a directory for
+  a link while a call is running changes nothing: the call keeps working in the directory it already
+  opened. A relative path starts at the workspace, and `~/workspace/...` or `$HOME/workspace/...`
+  start at the home, while `..`, `/root`, the home itself (`~/.ssh`) and `/workspace` are tool
+  errors, not requests to the host.
+- **The workspace root cannot be swapped.** A command owns the home and can rename `~/workspace`, so
+  the root is opened by name from the home's descriptor and never resolved through: a symlink sitting
   there is a tool error rather than a new root, and the next container puts a real directory back.
 - **Output is clipped.** A result over `MAX_TEXT` (30,000 characters) keeps its head and tail with a
   marker between, because every character is paid for again on the way to the model.
@@ -44,8 +48,8 @@ Around them:
   `/proc/$PPID/environ` either. Root-only steps are not a command's: put packages in the image.
 - **The workspace is the command's.** `/home/agent` and everything in it belongs to `agent`: the tree
   is handed over when the container starts (home and workspace both), and `write_file`/`edit_file`
-  hand over each file and directory they make, so a command can edit and delete what the server
-  wrote. A missing `~/workspace` is made at start.
+  hand over each file and directory they make, through the descriptor they opened, so a command can
+  edit and delete what the server wrote. A missing `~/workspace` is made at start.
 - **`bash` gets a small environment.** Only `PATH`, the locale (`LANG`, `LC_ALL`, `LC_CTYPE`), `TERM`,
   `TZ` and `TMPDIR` are copied from the container; `USER` and `LOGNAME` say `agent`, `HOME` is
   `/home/agent`, and `MCP_AUTH_TOKEN` and `MODAL_*` are not passed to a command.
@@ -231,14 +235,18 @@ pytest
 Nothing is deployed and nothing reaches Modal. `tests/test_instructions.py` loads the server in
 process with `SANDBOX_NAME=agent1` and checks that `instructions` carry the home and workspace, that
 each project goes in its own subdirectory, that the five tools are listed, and that no tool
-description repeats the rule. `tests/test_paths.py` checks that `_resolve` expands `~/workspace`,
-`$HOME/workspace` and relative paths to the workspace, and refuses the home, `/root`, `..` and a
-workspace a command has replaced with a symlink — for every tool. `tests/test_bash_env.py` checks the
-environment a command gets (`HOME=/home/agent`) and the user it
-runs as. `tests/test_workspace_owner.py` replaces the `chown` with a recorder and checks that the
-mounted home, the workspace made in it, a written file and its directories change hands, that a
-tree already owned costs no write, and that nothing changes hands through a symlinked workspace.
-`tests/test_deploy_sh.py` runs `deploy.sh` with a fake `modal` first on `PATH`: name and
+description repeats the rule. `tests/test_paths.py` checks that a tool path is split into components
+below the workspace — `~/workspace`, `$HOME/workspace` and relative spellings name the same place —
+and refuses the home, `/root`, `..`, and a workspace a command has replaced with a symlink, for every
+tool. `tests/test_file_access.py` checks what a tool opens: a link as a directory in the path or in
+the file's place is refused for every file tool (an internal link as well as an external one), a
+directory swapped for a link after it was opened is not reached, and no descriptor is left open on
+the success or the failure path. `tests/test_bash_env.py` checks the environment a command gets
+(`HOME=/home/agent`) and the user it runs as. `tests/test_workspace_owner.py` replaces
+`chown`/`fchown` with recorders and checks that the mounted home and the workspace made in it change
+hands, that a written file and the directories made for it are handed over through their descriptor,
+that a tree already owned costs no write, and that nothing changes hands through a symlinked
+workspace. `tests/test_deploy_sh.py` runs `deploy.sh` with a fake `modal` first on `PATH`: name and
 flag validation, the secret created once and kept on the next run, `--rotate-token`, and every
 failure path.
 
