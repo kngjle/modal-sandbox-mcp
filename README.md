@@ -35,7 +35,8 @@ Around them:
   errors, not requests to the host.
 - **The workspace root cannot be swapped.** A command owns the home and can rename `~/workspace`, so
   the root is opened by name from the home's descriptor and never resolved through: a symlink sitting
-  there is a tool error rather than a new root, and the next container puts a real directory back.
+  there is a tool error rather than a new root, and the next container puts a real directory back —
+  something else left in its place, a file say, is moved to `~/workspace.backup` rather than deleted.
 - **Output is clipped.** A result over `MAX_TEXT` (30,000 characters) keeps its head and tail with a
   marker between, because every character is paid for again on the way to the model.
 - **Writes persist.** `volume.commit()` runs after every tool that changes the volume, so the next
@@ -245,8 +246,8 @@ the success or the failure path. `tests/test_bash_env.py` checks the environment
 (`HOME=/home/agent`) and the user it runs as. `tests/test_workspace_owner.py` replaces
 `chown`/`fchown` with recorders and checks that the mounted home and the workspace made in it change
 hands, that a written file and the directories made for it are handed over through their descriptor,
-that a tree already owned costs no write, and that nothing changes hands through a symlinked
-workspace. `tests/test_deploy_sh.py` runs `deploy.sh` with a fake `modal` first on `PATH`: name and
+that a tree already owned costs no write, that nothing changes hands through a symlinked
+workspace, and that a file left at `~/workspace` is moved aside and replaced by a directory. `tests/test_deploy_sh.py` runs `deploy.sh` with a fake `modal` first on `PATH`: name and
 flag validation, the secret created once and kept on the next run, `--rotate-token`, and every
 failure path.
 

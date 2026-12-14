@@ -241,6 +241,59 @@ def test_prepare_workspace_needs_the_mounted_home(monkeypatch, tmp_path) -> None
     assert volume.commits == 0
 
 
+def test_prepare_workspace_moves_a_file_aside_and_makes_the_workspace(monkeypatch, tmp_path) -> None:
+    """A file left at ~/workspace would stop every cold start; it is moved, not lost."""
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = home / "workspace"
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
+    monkeypatch.setattr(modal_mcp, "_prepared", False)
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
+    volume = _Volume()
+    monkeypatch.setattr(modal_mcp, "volume", volume)
+    workspace.write_text("left by a command\n", encoding="utf-8")
+    items = record_chown(monkeypatch)
+
+    modal_mcp._prepare_workspace()
+
+    assert workspace.is_dir(), "the workspace is a real directory again, not a file"
+    assert list(workspace.iterdir()) == [], "nothing is put inside the repaired workspace"
+    backup = home / "workspace.backup"
+    assert backup.read_text(encoding="utf-8") == "left by a command\n", (
+        "the file is moved aside inside the home, so it is kept rather than deleted"
+    )
+    assert set(items) == {home, workspace, backup}, "the home, the workspace and the moved file are the command's"
+    assert volume.commits == 1
+
+    modal_mcp._prepare_workspace()
+
+    assert volume.commits == 1, "once repaired, the next request finds nothing to do"
+
+
+def test_prepare_workspace_keeps_an_earlier_backup(monkeypatch, tmp_path) -> None:
+    """A second repair takes a fresh name, so the first repair's file is still there."""
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = home / "workspace"
+    (home / "workspace.backup").write_text("first\n", encoding="utf-8")
+    (home / "workspace.backup.1").write_text("second\n", encoding="utf-8")
+    monkeypatch.setattr(modal_mcp, "AGENT_HOME", str(home))
+    monkeypatch.setattr(modal_mcp, "WORKSPACE", str(workspace))
+    monkeypatch.setattr(modal_mcp, "_prepared", False)
+    monkeypatch.setattr(modal_mcp, "_bash_identity", lambda: AGENT)
+    monkeypatch.setattr(modal_mcp, "volume", _Volume())
+    workspace.write_text("third\n", encoding="utf-8")
+    record_chown(monkeypatch)
+
+    modal_mcp._prepare_workspace()
+
+    assert workspace.is_dir()
+    assert (home / "workspace.backup").read_text(encoding="utf-8") == "first\n"
+    assert (home / "workspace.backup.1").read_text(encoding="utf-8") == "second\n"
+    assert (home / "workspace.backup.2").read_text(encoding="utf-8") == "third\n"
+
+
 def test_prepare_workspace_puts_a_real_directory_back_for_a_symlinked_workspace(monkeypatch, tmp_path) -> None:
     """A command that swapped ~/workspace for a link costs itself the link, not the home."""
     home, root = mounted_home(monkeypatch, tmp_path)

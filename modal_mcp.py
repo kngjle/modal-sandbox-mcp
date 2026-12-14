@@ -493,6 +493,20 @@ def _claim_tree(root: Path, ids: tuple[int, int]) -> int:
     return changed
 
 
+def _aside_path(workspace: Path) -> Path:
+    """A free name beside `workspace` to move a non-directory found in its place to.
+
+    `workspace.backup` first, then `workspace.backup.1`, `.2`, … so an earlier
+    repair's file is never overwritten by a later one.
+    """
+    candidate = workspace.with_name(f"{workspace.name}.backup")
+    index = 1
+    while os.path.lexists(candidate):
+        candidate = workspace.with_name(f"{workspace.name}.backup.{index}")
+        index += 1
+    return candidate
+
+
 _prepared = False
 
 
@@ -504,7 +518,9 @@ def _prepare_workspace() -> None:
     that tree root's, and a command has to be able to write in both, so it is
     handed over once when the container starts. A missing workspace is made here
     too, inside the mounted home, and one a command left as a symlink is replaced
-    by a real directory rather than followed.
+    by a real directory rather than followed. Anything else that is not a
+    directory — a file a command left in its place — is moved aside, never
+    deleted, so the container can still start and a command can repair it.
 
     Once per container: the walk is its whole cost, and no later request needs it.
     """
@@ -522,6 +538,15 @@ def _prepare_workspace() -> None:
         # pointed at is untouched.
         print(f"{WORKSPACE} was a symlink — removing it and making a real workspace directory.")
         workspace.unlink()
+    elif workspace.exists() and not workspace.is_dir():
+        # A command left something that is not a directory (a file, say) where the
+        # workspace belongs. `mkdir(exist_ok=True)` raises on it, which here stops
+        # the container while it builds the app, before any command could repair
+        # it. It is moved aside instead of deleted — it may be someone's work —
+        # and a real directory takes its place inside the mounted home.
+        aside = _aside_path(workspace)
+        workspace.rename(aside)
+        print(f"{WORKSPACE} was not a directory — moved it to {aside} and made a real workspace directory.")
     workspace.mkdir(parents=True, exist_ok=True)
     ids = _bash_identity()
     if ids is None:
