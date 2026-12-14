@@ -110,10 +110,16 @@ image = (
     .pip_install("mcp>=2.3,<3")
     # The user `bash` runs as, created here so every container has it at the same
     # UID; `bash` is the only thing that uses it, and the server keeps root.
+    # The home is made empty by hand: the volume mounts there, and Modal refuses a
+    # mount point that already holds anything, so the `/etc/skel` files
+    # `--create-home` would leave (`.bashrc`, `.profile`) break the deploy. Nothing
+    # here runs an interactive shell, so none of them are needed.
     .run_commands(
         f"groupadd --gid {BASH_GID} {BASH_USER}",
         f"useradd --uid {BASH_UID} --gid {BASH_GID} --shell /bin/bash --home-dir {AGENT_HOME}"
-        f" --create-home {BASH_USER}",
+        f" --no-create-home {BASH_USER}",
+        f"mkdir -p {AGENT_HOME}",
+        f"chown {BASH_UID}:{BASH_GID} {AGENT_HOME}",
     )
 )
 
